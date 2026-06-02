@@ -1717,8 +1717,18 @@ static void bore_display_search_result(bore_t* b, const char* arg, const char* f
     ex_cfile(&eap);
 
     memset(&eap, 0, sizeof(eap));
-    eap.cmdidx = CMD_cwindow;
-    ex_copen(&eap);
+    if (found == 1)
+    {
+        ++msg_silent;
+        eap.cmdidx = CMD_cfirst;
+        ex_cc(&eap);
+        --msg_silent;
+    }
+    else
+    {
+        eap.cmdidx = CMD_cwindow;
+        ex_copen(&eap);
+    }
 
     vim_free(title);
 }
