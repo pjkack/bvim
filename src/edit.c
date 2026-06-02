@@ -468,7 +468,7 @@ edit(
 
 	// set curwin->w_curswant for next K_DOWN or K_UP
 	if (!arrow_used)
-	    curwin->w_set_curswant = TRUE;
+	    curwin->w_set_curswant = true;
 
 	// If there is no typeahead may check for timestamps (e.g., for when a
 	// menu invoked a shell command).
@@ -1132,6 +1132,10 @@ doESCkey:
 	case K_COMMAND:		    // <Cmd>command<CR>
 	case K_SCRIPT_COMMAND:	    // <ScriptCmd>command<CR>
 	    {
+		bufref_T    save_curbuf;
+		varnumber_T tick = CHANGEDTICK(curbuf);
+
+		set_bufref(&save_curbuf, curbuf);
 		do_cmdkey_command(c, 0);
 
 #ifdef FEAT_TERMINAL
@@ -1139,10 +1143,15 @@ doESCkey:
 		    // Started a terminal that gets the input, exit Insert mode.
 		    goto doESCkey;
 #endif
-		if (curbuf->b_u_synced)
-		    // The command caused undo to be synced.  Need to save the
-		    // line for undo before inserting the next char.
+		if (curbuf->b_u_synced
+			|| (bufref_valid(&save_curbuf)
+			    && curbuf == save_curbuf.br_buf
+			    && tick != CHANGEDTICK(curbuf)))
+		{
+		    // The command synced undo or changed this buffer.
+		    // Save the cursor line before the next typed edit.
 		    ins_need_undo = TRUE;
+		}
 	    }
 	    break;
 
@@ -2502,7 +2511,19 @@ stop_arrow(void)
     else if (ins_need_undo)
     {
 	if (u_save_cursor() == OK)
+	{
+	    // A command or event may have moved the cursor before the next
+	    // edit. Pull Insstart back only when the cursor moved above it,
+	    // so that later edits can properly decide whether an extra undo
+	    // entry is needed. Advancing Insstart would mis-place '[ after a
+	    // register paste.
+	    if (LT_POS(curwin->w_cursor, Insstart))
+	    {
+		Insstart = curwin->w_cursor;
+		Insstart_textlen = (colnr_T)linetabsize_str(ml_get_curline());
+	    }
 	    ins_need_undo = FALSE;
+	}
     }
 
 #ifdef FEAT_FOLDING
@@ -2597,34 +2618,48 @@ stop_insert(
 	{
 	    pos_T	tpos = curwin->w_cursor;
 	    colnr_T	prev_col = end_insert_pos->col;
+	    colnr_T	strip_col;
 
 	    curwin->w_cursor = *end_insert_pos;
 	    check_cursor_col();  // make sure it is not past the line
-	    for (;;)
-	    {
-		if (gchar_cursor() == NUL && curwin->w_cursor.col > 0)
-		    --curwin->w_cursor.col;
-		cc = gchar_cursor();
-		if (!VIM_ISWHITE(cc))
-		    break;
-		if (del_char(TRUE) == FAIL)
-		    break;  // should not happen
-	    }
-	    if (curwin->w_cursor.lnum != tpos.lnum)
-		curwin->w_cursor = tpos;
-	    else if (curwin->w_cursor.col < prev_col)
-	    {
-		// reset tpos, could have been invalidated in the loop above
-		tpos = curwin->w_cursor;
-		tpos.col++;
-		if (cc != NUL && gchar_pos(&tpos) == NUL)
-		    ++curwin->w_cursor.col;	// put cursor back on the NUL
-	    }
 
-	    // <C-S-Right> may have started Visual mode, adjust the position for
-	    // deleted characters.
-	    if (VIsual_active)
-		check_visual_pos();
+	    // Where the loop would actually start (back up if on NUL).
+	    strip_col = curwin->w_cursor.col;
+	    if (gchar_cursor() == NUL && strip_col > 0)
+		--strip_col;
+
+	    // Don't strip if non-whitespace follows: setline() from a <Cmd>
+	    // mapping or CursorHoldI autocmd may have inserted content.
+	    if (*skipwhite(ml_get_curline() + strip_col) == NUL)
+	    {
+		curwin->w_cursor.col = strip_col;
+		for (;;)
+		{
+		    cc = gchar_cursor();
+		    if (!VIM_ISWHITE(cc))
+			break;
+		    if (del_char(TRUE) == FAIL)
+			break;  // should not happen
+		}
+		if (curwin->w_cursor.lnum != tpos.lnum)
+		    curwin->w_cursor = tpos;
+		else if (curwin->w_cursor.col < prev_col)
+		{
+		    // reset tpos, could have been invalidated in the loop above
+		    tpos = curwin->w_cursor;
+		    tpos.col++;
+		    if (cc != NUL && gchar_pos(&tpos) == NUL)
+			++curwin->w_cursor.col;	// put cursor back on the NUL
+		}
+
+		// <C-S-Right> may have started Visual mode, adjust the position for
+		// deleted characters.
+		if (VIsual_active)
+		    check_visual_pos();
+	    }
+	    else
+		// Non-whitespace follows, keep original cursor.
+		curwin->w_cursor = tpos;
 	}
     }
     did_ai = FALSE;
@@ -2740,7 +2775,7 @@ beginline(int flags)
 			       && !((flags & BL_FIX) && ptr[1] == NUL); ++ptr)
 		++curwin->w_cursor.col;
 	}
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
     }
     adjust_skipcol();
 }
@@ -2768,7 +2803,7 @@ oneright(void)
 	coladvance(getviscol() + ((*ptr != TAB
 					  && vim_isprintc((*mb_ptr2char)(ptr)))
 		    ? ptr2cells(ptr) : 1));
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
 	// Return OK if the cursor moved, FAIL otherwise (at window edge).
 	return (prevpos.col != curwin->w_cursor.col
 		    || prevpos.coladd != curwin->w_cursor.coladd) ? OK : FAIL;
@@ -2789,7 +2824,7 @@ oneright(void)
 	return FAIL;
     curwin->w_cursor.col += l;
 
-    curwin->w_set_curswant = TRUE;
+    curwin->w_set_curswant = true;
     adjust_skipcol();
     return OK;
 }
@@ -2836,7 +2871,7 @@ oneleft(void)
 		curwin->w_cursor.coladd = 0;
 	}
 
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
 	adjust_skipcol();
 	return OK;
     }
@@ -2844,7 +2879,7 @@ oneleft(void)
     if (curwin->w_cursor.col == 0)
 	return FAIL;
 
-    curwin->w_set_curswant = TRUE;
+    curwin->w_set_curswant = true;
     --curwin->w_cursor.col;
 
     // if the character on the left of the current cursor is a multi-byte
@@ -3354,7 +3389,7 @@ replace_do_bs(int limit_col)
 	{
 	    // Get the number of screen cells used by the character we are
 	    // going to delete.
-	    getvcol(curwin, &curwin->w_cursor, NULL, &start_vcol, NULL);
+	    getvcol(curwin, &curwin->w_cursor, NULL, &start_vcol, NULL, 0);
 	    orig_vcols = chartabsize(ml_get_cursor(), start_vcol);
 	}
 	if (has_mbyte)
@@ -3791,7 +3826,7 @@ ins_esc(
     // When an autoindent was removed, curswant stays after the
     // indent
     if (restart_edit == NUL && (colnr_T)temp == curwin->w_cursor.col)
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
 
     // Remember the last Insert position in the '^ mark.
     if ((cmdmod.cmod_flags & CMOD_KEEPJUMPS) == 0)
@@ -4740,7 +4775,7 @@ ins_left(void)
 	start_arrow(&tpos);
 	--(curwin->w_cursor.lnum);
 	coladvance((colnr_T)MAXCOL);
-	curwin->w_set_curswant = TRUE;	// so we stay at the end
+	curwin->w_set_curswant = true;	// so we stay at the end
     }
     else
 	vim_beep(BO_CRSR);
@@ -4800,7 +4835,7 @@ ins_s_left(void)
 	if (!end_change)
 	    AppendCharToRedobuff(K_S_LEFT);
 	(void)bck_word(1L, FALSE, FALSE);
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
     }
     else
 	vim_beep(BO_CRSR);
@@ -4822,7 +4857,7 @@ ins_right(void)
 	start_arrow_with_change(&curwin->w_cursor, end_change);
 	if (!end_change)
 	    AppendCharToRedobuff(K_RIGHT);
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
 	if (virtual_active())
 	    oneright();
 	else
@@ -4845,7 +4880,7 @@ ins_right(void)
 	    && curwin->w_cursor.lnum < curbuf->b_ml.ml_line_count)
     {
 	start_arrow(&curwin->w_cursor);
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
 	++curwin->w_cursor.lnum;
 	curwin->w_cursor.col = 0;
     }
@@ -4870,7 +4905,7 @@ ins_s_right(void)
 	if (!end_change)
 	    AppendCharToRedobuff(K_S_RIGHT);
 	(void)fwd_word(1L, FALSE, 0);
-	curwin->w_set_curswant = TRUE;
+	curwin->w_set_curswant = true;
     }
     else
 	vim_beep(BO_CRSR);
@@ -5152,8 +5187,8 @@ ins_tab(void)
 	}
 
 	// compute virtual column numbers of first white and cursor
-	getvcol(curwin, &fpos, &vcol, NULL, NULL);
-	getvcol(curwin, cursor, &want_vcol, NULL, NULL);
+	getvcol(curwin, &fpos, &vcol, NULL, NULL, 0);
+	getvcol(curwin, cursor, &want_vcol, NULL, NULL, 0);
 
 	init_chartabsize_arg(&cts, curwin, 0, vcol, tab, tab);
 

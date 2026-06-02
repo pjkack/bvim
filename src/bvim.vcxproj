@@ -263,11 +263,13 @@
     <ClCompile Include="session.c" />
     <ClCompile Include="sha256.c" />
     <ClCompile Include="sign.c" />
+    <ClCompile Include="socketserver.c" />
     <ClCompile Include="sound.c" />
     <ClCompile Include="spell.c" />
     <ClCompile Include="spellfile.c" />
     <ClCompile Include="spellsuggest.c" />
     <ClCompile Include="strings.c" />
+    <ClCompile Include="strptime.c" />
     <ClCompile Include="syntax.c" />
     <ClCompile Include="tag.c" />
     <ClCompile Include="term.c" />

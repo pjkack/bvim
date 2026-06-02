@@ -423,6 +423,12 @@
     <ClCompile Include="vim9generics.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="socketserver.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="strptime.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="bvim.rc">
