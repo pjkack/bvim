@@ -130,6 +130,7 @@ match_add(
 		subl = li->li_tv.vval.v_list;
 		if (subl == NULL)
 		    goto fail;
+		CHECK_LIST_MATERIALIZE(subl);
 		subli = subl->lv_first;
 		if (subli == NULL)
 		    goto fail;
@@ -338,6 +339,7 @@ init_search_hl(win_T *wp, match_T *search_hl)
  */
     static int
 next_search_hl_pos(
+    buf_T	    *buf,	// buffer for the match
     match_T	    *shl,	// points to a match
     linenr_T	    lnum,
     matchitem_T	    *match,	// match item with positions
@@ -374,16 +376,24 @@ next_search_hl_pos(
     match->mit_pos_cur = 0;
     if (found >= 0)
     {
-	colnr_T	start = match->mit_pos_array[found].col == 0
-				     ? 0 : match->mit_pos_array[found].col - 1;
-	colnr_T	end = match->mit_pos_array[found].col == 0
-			    ? MAXCOL : start + match->mit_pos_array[found].len;
+	llpos_T	    *pos = &match->mit_pos_array[found];
+	varnumber_T start = pos->col == 0 ? 0 : (varnumber_T)pos->col - 1;
+	varnumber_T end = pos->col == 0 ? MAXCOL : start + pos->len;
+
+	// The column and length are given by the user.  A position after the
+	// end of the line, or one that ends before the start of the line, does
+	// not match.  Otherwise clamp the columns, so that they can be used to
+	// index the line and don't overflow.
+	if (start > ml_get_buf_len(buf, lnum) || (start < 0 && end <= 0))
+	    return 0;
+	start = MAX(start, 0);
+	end   = MIN(end, MAXCOL);
 
 	shl->lnum = lnum;
 	shl->rm.startpos[0].lnum = 0;
-	shl->rm.startpos[0].col = start;
+	shl->rm.startpos[0].col = (colnr_T)start;
 	shl->rm.endpos[0].lnum = 0;
-	shl->rm.endpos[0].col = end;
+	shl->rm.endpos[0].col = (colnr_T)end;
 	shl->is_addpos = TRUE;
 	shl->has_cursor = FALSE;
 	match->mit_pos_cur = found + 1;
@@ -499,7 +509,8 @@ next_search_hl(
 	    }
 	}
 	else if (cur != NULL)
-	    nmatched = next_search_hl_pos(shl, lnum, cur, matchcol);
+	    nmatched = next_search_hl_pos(win->w_buffer, shl, lnum, cur,
+								matchcol);
 	else
 	    nmatched = 0;
 	if (nmatched == 0)
@@ -1035,7 +1046,8 @@ f_getmatches(typval_T *argvars UNUSED, typval_T *rettv UNUSED)
 		    list_append_number(l, (varnumber_T)llpos->len);
 		}
 		sprintf(buf, "pos%d", i + 1);
-		dict_add_list(dict, buf, l);
+		if (dict_add_list(dict, buf, l) == FAIL)
+		    list_unref(l);
 	    }
 	}
 	else
@@ -1056,7 +1068,8 @@ f_getmatches(typval_T *argvars UNUSED, typval_T *rettv UNUSED)
 	    dict_add_string_len(dict, "conceal", (char_u *)&buf, buflen);
 	}
 #  endif
-	list_append_dict(rettv->vval.v_list, dict);
+	if (list_append_dict(rettv->vval.v_list, dict) == FAIL)
+	    dict_unref(dict);
 	cur = cur->mit_next;
     }
 # endif
@@ -1133,6 +1146,7 @@ f_setmatches(typval_T *argvars UNUSED, typval_T *rettv UNUSED)
 		    s = list_alloc();
 		    if (s == NULL)
 			return;
+		    ++s->lv_refcount;
 		}
 
 		// match from matchaddpos()
@@ -1142,10 +1156,12 @@ f_setmatches(typval_T *argvars UNUSED, typval_T *rettv UNUSED)
 		    if ((di = dict_find(d, (char_u *)buf, -1)) != NULL)
 		    {
 			if (di->di_tv.v_type != VAR_LIST)
+			{
+			    list_unref(s);
 			    return;
+			}
 
 			list_append_tv(s, &di->di_tv);
-			s->lv_refcount++;
 		    }
 		    else
 			break;

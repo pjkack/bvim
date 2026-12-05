@@ -15,6 +15,16 @@
 # ifdef VMS
 #  include "gui_gtk_vms.h"
 # endif
+# ifndef USE_GTK4
+#  include <X11/Intrinsic.h>
+# endif
+# pragma GCC diagnostic push
+# pragma GCC diagnostic ignored "-Wstrict-prototypes"
+# if !defined(USE_GTK3) && !defined(USE_GTK4)
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+# endif
+# include <gtk/gtk.h>
+# pragma GCC diagnostic pop
 # ifdef USE_GTK4
 // Types used in proto files but not available without X11 headers
 typedef void *Widget;
@@ -23,13 +33,7 @@ typedef void  Display;
 typedef unsigned long Window;
 typedef unsigned long Atom;
 typedef GdkEvent GdkEventKey;	// GTK4: GdkEventKey merged into GdkEvent
-# else
-#  include <X11/Intrinsic.h>
 # endif
-# pragma GCC diagnostic push
-# pragma GCC diagnostic ignored "-Wstrict-prototypes"
-# include <gtk/gtk.h>
-# pragma GCC diagnostic pop
 #endif
 
 #ifdef FEAT_GUI_HAIKU
@@ -273,6 +277,10 @@ typedef struct Gui
 #ifdef FEAT_DIRECTX
     bool	directx_enabled;    // DirectX (DirectWrite) rendering active
 #endif
+#if defined(FEAT_GUI_GTK) && defined(USE_GTK4)
+    int		bleed_right;	    // Number of pixels to bleed bg color right
+    int		bleed_bot;	    // Number of pixels to bleed bg color down
+#endif
 
 #ifdef FEAT_MENU
 # ifndef FEAT_GUI_GTK
@@ -384,9 +392,9 @@ typedef struct Gui
     GdkColor	*bgcolor;	    // GDK-styled background color
     GdkColor	*spcolor;	    // GDK-styled special color
 # endif
-# if defined(USE_GTK3) || defined(USE_GTK4)
+# if defined(USE_GTK3) && !defined(USE_GTK4)
     cairo_surface_t *surface;       // drawarea surface
-# else
+# elif !defined(USE_GTK4)
     GdkGC	*text_gc;	    // cached GC for normal text
 # endif
     PangoContext     *text_context; // the context used for all text
@@ -403,8 +411,18 @@ typedef struct Gui
     char_u	*browse_fname;	    // file name from filedlg
 
     guint32	event_time;
+# ifdef FEAT_GUI_DIALOG
+    // Multiple dialogs not allowed, just tracked for future use.
+    int		dialogs_active;     // number of active GUI dialogs
+    // Suppress focus-in event when focus returns.
+    int		dialog_focus_pending;
+# endif
+    bool	is_x11;	            // active gdk backend in gtk is x11
 # ifdef GDK_WINDOWING_WAYLAND
     bool	is_wayland;	    // active gdk backend in gtk is wayland
+# endif
+# if defined(FEAT_IMAGE) && defined(FEAT_GUI_GTK)
+    double	scale;		    // Current scaling (may be fractional)
 # endif
 #endif	// FEAT_GUI_GTK
 
@@ -477,6 +495,14 @@ typedef struct Gui
 #endif
 #if defined(FEAT_GUI_GTK) && defined(USE_GTK4)
     int decor_height;
+
+    // Used for clipboard functionality in GTK4 GUI
+    GdkContentProvider *regular_provider;
+    GdkContentProvider *primary_provider;
+
+# ifdef FEAT_DND
+    GtkDropTargetAsync *drop_target;
+# endif
 #endif
 } gui_T;
 

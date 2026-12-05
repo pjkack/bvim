@@ -135,10 +135,10 @@ fuzzy_match(
 	if (has_match(pat, str))
 	{
 	    fzy_score = match_positions(pat, str, matches + numMatches);
-	    score = (fzy_score == SCORE_MIN) ? INT_MIN + 1
-		: (fzy_score == SCORE_MAX) ? INT_MAX
-		: (fzy_score < 0) ? (int)ceil(fzy_score * SCORE_SCALE - 0.5)
-		: (int)floor(fzy_score * SCORE_SCALE + 0.5);
+	    if (fzy_score != SCORE_MIN)
+		score = (fzy_score == SCORE_MAX) ? INT_MAX
+		    : (fzy_score < 0) ? (int)ceil(fzy_score * SCORE_SCALE - 0.5)
+		    : (int)floor(fzy_score * SCORE_SCALE + 0.5);
 	}
 
 	if (score == FUZZY_SCORE_NONE)
@@ -232,6 +232,7 @@ fuzzy_match_in_list(
     listitem_T	    *li;
     long	    match_count = 0;
     int_u	    matches[FUZZY_MATCH_MAX_LEN];
+    int		    prev_lock;
 
     len = list_len(l);
     if (len == 0)
@@ -242,6 +243,11 @@ fuzzy_match_in_list(
     items = ALLOC_CLEAR_MULT(fuzzyItem_T, len);
     if (items == NULL)
 	return;
+
+    // The "text_cb" callback must not change the List, it could free the
+    // current item.  VAR_FIXED, so that :unlockvar can't undo it.
+    prev_lock = l->lv_lock;
+    l->lv_lock = VAR_FIXED;
 
     // For all the string items in items, get the fuzzy matching score
     FOR_ALL_LIST_ITEMS(l, li)
@@ -361,6 +367,8 @@ fuzzy_match_in_list(
 	}
 	clear_tv(&rettv);
     }
+
+    l->lv_lock = prev_lock;
 
     if (match_count > 0)
     {
@@ -992,12 +1000,13 @@ has_match(char_u *needle, char_u *haystack)
     while (*n_ptr)
     {
 	int n_char = mb_ptr2char(n_ptr);
+	int n_upper = MB_TOUPPER(n_char);
 	int found = FALSE;
 
 	while (*h_ptr)
 	{
 	    int h_char = mb_ptr2char(h_ptr);
-	    if (h_char == n_char || h_char == MB_TOUPPER(n_char))
+	    if (h_char == n_char || h_char == n_upper)
 	    {
 		found = TRUE;
 		h_ptr += mb_ptr2len(h_ptr);
@@ -1137,8 +1146,6 @@ match_positions(char_u *needle, char_u *haystack, int_u *positions)
     if (m > MATCH_MAX_LEN || n > m)
     {
 	// Unreasonably large candidate: return no score
-	// If it is a valid match it will still be returned, it will
-	// just be ranked below any reasonably sized candidates
 	return SCORE_MIN;
     }
     else if (n == m)
@@ -1146,12 +1153,26 @@ match_positions(char_u *needle, char_u *haystack, int_u *positions)
 	// Since this method can only be called with a haystack which
 	// matches needle. If the lengths of the strings are equal the
 	// strings themselves must also be equal (ignoring case).
-	if (positions)
+	// After truncation to MATCH_MAX_LEN n == m can also happen for
+	// unequal strings, so check before taking the shortcut.
+	bool equal = true;
+	for (int i = 0; i < n; i++)
 	{
-	    for (int i = 0; i < n; i++)
-		positions[i] = i;
+	    if (match.lower_needle[i] != match.lower_haystack[i])
+	    {
+		equal = false;
+		break;
+	    }
 	}
-	return SCORE_MAX;
+	if (equal)
+	{
+	    if (positions)
+	    {
+		for (int i = 0; i < n; i++)
+		    positions[i] = i;
+	    }
+	    return SCORE_MAX;
+	}
     }
 
     // ensure n * MATCH_MAX_LEN * 2 won't overflow

@@ -78,6 +78,9 @@
     <ClCompile Include="hardcopy.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="hardcopy_postscript.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="hashtab.c">
       <Filter>Source Files</Filter>
     </ClCompile>

@@ -609,6 +609,23 @@ func Test_equalalways_on_close()
   set equalalways&
 endfunc
 
+func Test_equalalways_on_open()
+  set equalalways
+  vsplit
+  split
+  wincmd l
+  windo vsplit
+
+  let basewidth = winwidth(1)
+
+  for win in range(2, winnr("$"))
+    call assert_true(abs(winwidth(win) - basewidth) <= 1)
+  endfor
+
+  only
+  set equalalways&
+endfunc
+
 func Test_win_screenpos()
   CheckFeature quickfix
 
@@ -1432,6 +1449,69 @@ func Test_window_width_adjust()
   new | only
 endfunc
 
+" Windows must fit in the screen after making it narrower with nested frames
+" with 'winfixwidth' set.
+func Test_window_width_adjust_nested_winfixwidth()
+  CheckNotGui
+  CheckNotMSWindows
+  let save_columns = &columns
+  let save_lines = &lines
+  set columns=233 lines=58
+  only!
+  belowright 9split
+  wincmd k
+  belowright 9split
+  wincmd k
+  leftabove 92vsplit
+  setlocal winfixwidth
+  topleft 19vsplit
+  setlocal winfixwidth
+
+  set columns=25 lines=16
+  redraw!
+  for info in getwininfo()
+    call assert_true(info.wincol + info.width - 1 <= &columns,
+          \ printf('window %d ends at column %d, &columns is %d',
+          \ info.winid, info.wincol + info.width - 1, &columns))
+  endfor
+
+  only!
+  setlocal nowinfixwidth
+  let &columns = save_columns
+  let &lines = save_lines
+endfunc
+
+" Same for the height with nested frames with 'winfixheight' set.
+func Test_window_height_adjust_nested_winfixheight()
+  CheckNotGui
+  CheckNotMSWindows
+  let save_columns = &columns
+  let save_lines = &lines
+  set columns=233 lines=58
+  only!
+  rightbelow 9vsplit
+  wincmd h
+  rightbelow 9vsplit
+  wincmd h
+  aboveleft 30split
+  setlocal winfixheight
+  topleft 15split
+  setlocal winfixheight
+
+  set lines=10
+  redraw!
+  for info in getwininfo()
+    call assert_true(info.winrow + info.height - 1 <= &lines - &cmdheight,
+          \ printf('window %d ends at row %d, &lines is %d',
+          \ info.winid, info.winrow + info.height - 1, &lines))
+  endfor
+
+  only!
+  setlocal nowinfixheight
+  let &columns = save_columns
+  let &lines = save_lines
+endfunc
+
 " Test for jumping to a vertical/horizontal neighbor window based on the
 " current cursor position
 func Test_window_goto_neighbor()
@@ -2024,6 +2104,34 @@ func Test_splitkeep_screen_cursor_pos()
   set splitkeep&
 endfunc
 
+func Test_splitkeep_phantom_jump()
+  set splitbelow
+  call setline(1, range(1, 100))
+  split
+
+  " Move cursor to last visible line so it is at risk of being pushed off
+  normal! L
+  let old = getcurpos()
+
+  " No jumps, just 3 header lines
+  call assert_equal(3, execute('jumps')->split('\n')->len())
+
+  " Switching to "screen" was causing vim to not update relevant variables
+  set splitkeep=screen
+
+  " Reduce window 2's space, and so bump up the cursor
+  set cmdheight=2
+
+  " Cursor has moved up a single line in the buffer, respecting splitkeep
+  call assert_equal(4, execute('jumps')->split('\n')->len())
+
+  let old[1] = old[1] - 1
+  call assert_equal(old, getcurpos())
+
+  %bwipeout!
+  set splitbelow& splitkeep& cmdheight&
+endfunc
+
 func Test_splitkeep_cmdheight()
   set splitkeep=screen
   call setline(1, range(&lines))
@@ -2032,6 +2140,47 @@ func Test_splitkeep_cmdheight()
   call assert_equal(&lines - 1, line('.'))
   %bwipeout!
   set splitkeep& cmdheight&
+endfunc
+
+func Test_splitkeep_screen_smoothscroll()
+  set splitkeep=screen
+  setlocal smoothscroll
+  call setline(1, [repeat('x', 3000)] + repeat(['line'], 10))
+  exe "normal! gg10\<C-E>"
+  redraw
+  let skipcol = winsaveview().skipcol
+  call assert_notequal(0, skipcol)
+
+  " Keeping the same screen lines also keeps the position in a long line.
+  split
+  close
+  redraw
+  call assert_equal(skipcol, winsaveview().skipcol)
+
+  %bwipeout!
+  set splitkeep&
+endfunc
+
+func Test_aucmd_win_scroll_multibyte()
+  " Using the autocommand window must not scroll the current window when the
+  " cursor is behind multi-byte characters.
+  set splitkeep=cursor
+  " Use a window with a fixed size, the size of the screen may change while
+  " the test is running.
+  call NewWindow(11, 40)
+  call setline(1, repeat([repeat(nr2char(0x3042), 100)], 20))
+  normal! G050l
+  redraw
+  let topline = line('w0')
+
+  for i in range(3)
+    call bufload(bufadd(''))
+  endfor
+  call assert_equal(topline, line('w0'))
+
+  %bwipeout!
+  only!
+  set splitkeep&
 endfunc
 
 func Test_splitkeep_cursor()
@@ -2479,6 +2628,56 @@ func Test_winfixheight_resize_wmh_zero()
 
   cclose
   set winminheight& laststatus&
+endfunc
+
+" Splitting the only window while it has 'winfixheight' set and 'laststatus' is
+" one must not leave a screen line unused.
+func Test_winfixheight_split_only_window()
+  set laststatus=1
+  new
+  only!
+  setlocal winfixheight
+  split
+  " Two windows, both with a status line, and the command line.
+  call assert_equal(&lines - &cmdheight - 2, winheight(1) + winheight(2))
+
+  only!
+  setlocal winfixheight&
+  set laststatus&
+  bwipe!
+endfunc
+
+" Test that closing a window respects 'winfixwidth' and 'winfixheight'
+" when the freed space goes to a group of windows.
+func Test_winfixsize_close_non_leaf_frame()
+  for vertical in [v:true, v:false]
+    let opt = vertical ? 'winfixwidth' : 'winfixheight'
+    let split = vertical ? 'vertical ' : ''
+    let other = vertical ? '' : 'vertical '
+    let move = vertical ? 'l' : 'j'
+    let Size = {id -> vertical ? winwidth(win_id2win(id))
+          \                     : winheight(win_id2win(id))}
+
+    exe split .. 'split | ' .. split .. 'resize ' .. (vertical ? 30 : 5)
+    exe 'setlocal ' .. opt
+    let b = win_getid()
+    exe 'wincmd ' .. move
+    let c = win_getid()
+    exe 'botright ' .. other .. 'split'
+    exe 'topleft ' .. split .. 'split | ' .. split .. 'resize 4'
+    let a = win_getid()
+
+    let b0 = Size(b)
+    let c0 = Size(c)
+    let a0 = Size(a)
+    close
+
+    call assert_equal(b0, Size(b), opt)
+    call assert_equal(c0 + a0 + 1, Size(c), opt)
+
+    call win_execute(b, 'setlocal no' .. opt)
+    only!
+  endfor
 endfunc
 
 " Test that setting 'laststatus' from 0 to 2 gives all windows in a vertical

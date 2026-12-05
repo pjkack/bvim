@@ -51,6 +51,8 @@ typedef struct {
 					// else NULL if we don't.
     vwl_data_offer_T	*offer;		// Current offer for the selection
 
+    bool		new_offer;	// Set to true every time there is a new
+					// data offer.
     bool		own_success;	// Used by clip_wl_own_selection()
     bool		available;	// If selection is ready to serve/use
 
@@ -72,7 +74,9 @@ typedef struct {
 // Mimes with a lower index in the array are prioritized first when we are
 // receiving data.
 static const char *supported_mimes[] = {
+    VIMENC_MIMETYPE_NAME,
     VIMENC_ATOM_NAME,
+    VIM_MIMETYPE_NAME,
     VIM_ATOM_NAME,
     "text/plain;charset=utf-8",
     "text/plain",
@@ -85,6 +89,7 @@ clip_wl_T clip_wl;
 
 static void
 clip_wl_receive_data(Clipboard_T *cbd, const char *mime_type, int fd);
+static bool clip_wl_need_request(Clipboard_T *cbd);
 static void clip_wl_request_selection(Clipboard_T *cbd);
 static int clip_wl_own_selection(Clipboard_T *cbd);
 static void clip_wl_lose_selection(Clipboard_T *cbd);
@@ -510,7 +515,7 @@ clip_invert_rectangle(
 	gui_mch_invert_rectangle(row, col, height, width);
     else
 # endif
-	screen_draw_rectangle(row, col, height, width, invert);
+	screen_draw_rectangle(row, col, height, width, invert, FALSE);
 # ifdef FEAT_PROP_POPUP
     screen_zindex = 0;
 # endif
@@ -1153,6 +1158,8 @@ clip_copy_modeless_selection(int both UNUSED)
 	len *= 2;	// max. 2 bytes per display cell
     else if (enc_utf8)
 	len *= MB_MAXBYTES;
+    // A newline is added after each row
+    len += row2 - row1 + 2;
     buffer = alloc(len);
     if (buffer == NULL)	    // out of memory
 	return;
@@ -1229,7 +1236,6 @@ clip_copy_modeless_selection(int both UNUSED)
 	    {
 		int	off;
 		int	i;
-		int	ci;
 
 		off = LineOffset[row];
 		for (i = start_col; i < end_col; ++i)
@@ -1239,17 +1245,8 @@ clip_copy_modeless_selection(int both UNUSED)
 		    if (ScreenLinesUC[off + i] == 0)
 			*bufp++ = ScreenLines[off + i];
 		    else
-		    {
-			bufp += utf_char2bytes(ScreenLinesUC[off + i], bufp);
-			for (ci = 0; ci < Screen_mco; ++ci)
-			{
-			    // Add a composing character.
-			    if (ScreenLinesC[ci][off + i] == 0)
-				break;
-			    bufp += utf_char2bytes(ScreenLinesC[ci][off + i],
-									bufp);
-			}
-		    }
+			// Includes the composing characters.
+			bufp += utfc_char2bytes(off + i, bufp);
 		    // Skip right half of double-wide character.
 		    if (ScreenLines[off + i + 1] == 0)
 			++i;
@@ -1424,6 +1421,10 @@ open_app_context(void)
 
 static Atom	vim_atom;	// Vim's own special selection format
 static Atom	vimenc_atom;	// Vim's extended selection format
+static Atom	vim_mt_atom;	// Vim's own special selection format (in mime
+				// type format)
+static Atom	vimenc_mt_atom;	// Vim's extended selection format (in mime type
+				// format)
 static Atom	utf8_atom;
 static Atom	compound_text_atom;
 static Atom	text_atom;
@@ -1435,6 +1436,8 @@ x11_setup_atoms(Display *dpy)
 {
     vim_atom	       = XInternAtom(dpy, VIM_ATOM_NAME,   False);
     vimenc_atom	       = XInternAtom(dpy, VIMENC_ATOM_NAME,False);
+    vim_mt_atom	       = XInternAtom(dpy, VIM_MIMETYPE_NAME,   False);
+    vimenc_mt_atom     = XInternAtom(dpy, VIMENC_MIMETYPE_NAME,False);
     utf8_atom	       = XInternAtom(dpy, "UTF8_STRING",   False);
     compound_text_atom = XInternAtom(dpy, "COMPOUND_TEXT", False);
     text_atom	       = XInternAtom(dpy, "TEXT",	   False);
@@ -1476,13 +1479,15 @@ clip_x11_convert_selection_cb(
     // requestor wants to know what target types we support
     if (*target == targets_atom)
     {
-	static Atom array[7];
+	static Atom array[9];
 
 	*value = (XtPointer)array;
 	i = 0;
 	array[i++] = targets_atom;
 	array[i++] = vimenc_atom;
 	array[i++] = vim_atom;
+	array[i++] = vimenc_mt_atom;
+	array[i++] = vim_mt_atom;
 	if (enc_utf8)
 	    array[i++] = utf8_atom;
 	array[i++] = XA_STRING;
@@ -1499,8 +1504,10 @@ clip_x11_convert_selection_cb(
 
     if (       *target != XA_STRING
 	    && *target != vimenc_atom
+	    && *target != vimenc_mt_atom
 	    && (*target != utf8_atom || !enc_utf8)
 	    && *target != vim_atom
+	    && *target != vim_mt_atom
 	    && *target != text_atom
 	    && *target != compound_text_atom)
 	return False;
@@ -1511,11 +1518,11 @@ clip_x11_convert_selection_cb(
 	return False;
 
     // For our own format, the first byte contains the motion type
-    if (*target == vim_atom)
+    if (*target == vim_atom || *target == vim_mt_atom)
 	(*length)++;
 
     // Our own format with encoding: motion 'encoding' NUL text
-    if (*target == vimenc_atom)
+    if (*target == vimenc_atom || *target == vimenc_mt_atom)
 	*length += STRLEN(p_enc) + 2;
 
     if (save_length < *length || save_length / 2 >= *length)
@@ -1558,20 +1565,26 @@ clip_x11_convert_selection_cb(
 	save_result = (char_u *)*value;
 	save_length = *length;
     }
-    else if (*target == vimenc_atom)
+    else if (*target == vimenc_atom || *target == vimenc_mt_atom)
     {
 	int l = STRLEN(p_enc);
 
 	save_result[0] = motion_type;
 	STRCPY(save_result + 1, p_enc);
 	mch_memmove(save_result + l + 2, string, (size_t)(*length - l - 2));
-	*type = vimenc_atom;
+	if (*target == vimenc_atom)
+	    *type = vimenc_atom;
+	else
+	    *type = vimenc_mt_atom;
     }
     else
     {
 	save_result[0] = motion_type;
 	mch_memmove(save_result + 1, string, (size_t)(*length - 1));
-	*type = vim_atom;
+	if (*target == vim_atom)
+	    *type = vim_atom;
+	else
+	    *type = vim_mt_atom;
     }
     *format = 8;	    // 8 bits per char
     vim_free(string);
@@ -1681,13 +1694,13 @@ clip_x11_request_selection_cb(
     }
     p = (char_u *)value;
     len = *length;
-    if (*type == vim_atom)
+    if (*type == vim_atom || *type == vim_mt_atom)
     {
 	motion_type = *p++;
 	len--;
     }
 
-    else if (*type == vimenc_atom)
+    else if (*type == vimenc_atom || *type == vimenc_mt_atom)
     {
 	char_u		*enc;
 	vimconv_T	conv;
@@ -1765,15 +1778,17 @@ clip_x11_request_selection(
     time_t	start_time;
     int		timed_out = FALSE;
 
-    for (i = 0; i < 6; i++)
+    for (i = 0; i < 8; i++)
     {
 	switch (i)
 	{
-	    case 0:  type = vimenc_atom;	break;
-	    case 1:  type = vim_atom;		break;
-	    case 2:  type = utf8_atom;		break;
-	    case 3:  type = compound_text_atom; break;
-	    case 4:  type = text_atom;		break;
+	    case 0:  type = vimenc_mt_atom;	break;
+	    case 1:  type = vimenc_atom;	break;
+	    case 2:  type = vim_mt_atom;	break;
+	    case 3:  type = vim_atom;		break;
+	    case 4:  type = utf8_atom;		break;
+	    case 5:  type = compound_text_atom; break;
+	    case 6:  type = text_atom;		break;
 	    default: type = XA_STRING;
 	}
 	if (type == utf8_atom
@@ -2126,6 +2141,12 @@ clip_get_selection(Clipboard_T *cbd)
     }
     else if (!is_clipboard_needs_update())
     {
+# ifdef FEAT_WAYLAND_CLIPBOARD
+	// If current data offer has not changed, then do nothing, the clipboard
+	// register should be up to date.
+	if (clipmethod == CLIPMETHOD_WAYLAND && !clip_wl_need_request(cbd))
+	    return;
+# endif
 	clip_free_selection(cbd);
 
 	// Try to get selected text from another window
@@ -2155,7 +2176,7 @@ clip_yank_selection(
     str_to_reg(y_ptr, type, str, len, -1, FALSE);
 }
 
-    static int
+    int
 clip_convert_selection_offset(
 	char_u	    **str,
 	long_u	    *len,
@@ -2361,6 +2382,8 @@ vwl_data_device_listener_event_selection(
     // Destroy previous offer if any, it is now invalid
     vwl_data_offer_destroy(sel->offer);
 
+    sel->new_offer = true;
+
     // There are two cases when sel->offer is NULL
     // 1. No one owns the selection
     // 2. We own the selection (we'll just access the register directly)
@@ -2376,7 +2399,6 @@ vwl_data_device_listener_event_selection(
     // Save offer. When we want to request data, then we'll actually call the
     // receive method.
     sel->offer = offer;
-
 }
 
     static void
@@ -2407,6 +2429,7 @@ vwl_data_device_listener_event_finished(
     vwl_data_source_destroy(sel->source);
     vwl_data_offer_destroy(sel->offer);
     sel->available = FALSE;
+    sel->new_offer = true;
 
     vwl_data_device_destroy(device);
 }
@@ -2430,6 +2453,9 @@ clip_init_wayland(void)
 	return FAIL;
 
     memset(&clip_wl, 0, sizeof(clip_wl));
+
+    clip_wl.regular.new_offer = true;
+    clip_wl.primary.new_offer = true;
 
     clip_wl.seat = vwl_connection_get_seat(wayland_ct, (char *)p_wse);
 
@@ -2554,16 +2580,19 @@ clip_reset_wayland(void)
     return OK;
 }
 
+
 /*
  * Read data from a file descriptor and write it to the given clipboard.
  */
     static void
 clip_wl_receive_data(Clipboard_T *cbd, const char *mime_type, int fd)
 {
-    char_u	*start, *final, *enc;
+    char_u	*start, *final;
+    long	len;
     garray_T	buf;
     int		motion_type = MAUTO;
     ssize_t	r = 0;
+    char_u	*tofree = NULL;
 #  ifndef HAVE_SELECT
     struct pollfd   pfd;
 
@@ -2628,47 +2657,34 @@ clip_wl_receive_data(Clipboard_T *cbd, const char *mime_type, int fd)
     }
 
     final = buf.ga_data;
+    len = buf.ga_len;
 
-    if (STRCMP(mime_type, VIM_ATOM_NAME) == 0 && buf.ga_len >= 2)
-    {
-	motion_type = *final++;
-	buf.ga_len--;
-    }
-    else if (STRCMP(mime_type, VIMENC_ATOM_NAME) == 0 && buf.ga_len >= 3)
-    {
-	vimconv_T   conv;
-	int	    convlen;
-
-	// first byte is motion type
-	motion_type = *final++;
-	buf.ga_len--;
-
-	// Get encoding of selection
-	enc = final;
-
-	// Skip the encoding type including null terminator in final text
-	final += STRLEN(final) + 1;
-
-	// Subtract pointers to get length of encoding;
-	buf.ga_len -= final - enc;
-
-	conv.vc_type = CONV_NONE;
-	convert_setup(&conv, enc, p_enc);
-	if (conv.vc_type != CONV_NONE)
-	{
-	   char_u *tmp;
-
-	   convlen = buf.ga_len;
-	   tmp = string_convert(&conv, final, &convlen);
-	   buf.ga_len = convlen;
-	   if (tmp != NULL)
-		final = tmp;
-	   convert_setup(&conv, NULL, NULL);
-	}
-    }
-
-    clip_yank_selection(motion_type, final, (long)buf.ga_len, cbd);
+    if (clip_convert_data(&final, &len, &motion_type,
+	    STRCMP(mime_type, VIM_ATOM_NAME) == 0
+	    || STRCMP(mime_type, VIM_MIMETYPE_NAME) == 0,
+	    STRCMP(mime_type, VIMENC_ATOM_NAME) == 0
+	    || STRCMP(mime_type, VIMENC_MIMETYPE_NAME) == 0, &tofree) == OK)
+	clip_yank_selection(motion_type, final, len, cbd);
     ga_clear(&buf);
+    vim_free(tofree);
+}
+
+/*
+ * Return true if current data offer has changed.
+ */
+    static bool
+clip_wl_need_request(Clipboard_T *cbd)
+{
+    clip_wl_selection_T *sel = clip_wl_get_selection_from_cbd(cbd);
+
+    if (wayland_ct == NULL)
+	// So that when the connection is back up, we don't ignore data requests
+	return true;
+
+    if (vwl_connection_roundtrip(wayland_ct) == FAIL)
+	return true;
+
+    return sel->new_offer;
 }
 
 /*
@@ -2693,7 +2709,10 @@ clip_wl_request_selection(Clipboard_T *cbd)
 	goto clear;
 
     if (sel->offer == NULL)
+    {
+	sel->new_offer = false;
 	goto clear;
+    }
 
     mime_types_len = sel->offer->mime_types.ga_len;
     mime_types = sel->offer->mime_types.ga_data;
@@ -2717,8 +2736,10 @@ clip_wl_request_selection(Clipboard_T *cbd)
 		   // closes their end we receive an EOF.
 
     if (vwl_connection_flush(wayland_ct) >= 0)
+    {
 	clip_wl_receive_data(cbd, chosen_mime, fds[0]);
-
+	sel->new_offer = false;
+    }
     close(fds[0]);
 
     return;
@@ -2772,8 +2793,10 @@ vwl_data_source_listener_event_send(
     // format, after the first byte is the encoding type, which is null
     // terminated.
 
-    is_vimenc = STRCMP(mime_type, VIMENC_ATOM_NAME) == 0;
-    is_vim = STRCMP(mime_type, VIM_ATOM_NAME) == 0;
+    is_vimenc = STRCMP(mime_type, VIMENC_ATOM_NAME) == 0
+	|| STRCMP(mime_type, VIMENC_MIMETYPE_NAME) == 0;
+    is_vim = STRCMP(mime_type, VIM_ATOM_NAME) == 0
+	|| STRCMP(mime_type, VIM_MIMETYPE_NAME) == 0;
 
     if (is_vimenc)
 	offset += 2 + STRLEN(p_enc);
@@ -2911,6 +2934,7 @@ clip_wl_lose_selection(Clipboard_T *cbd)
 {
     clip_wl_selection_T *sel = clip_wl_get_selection_from_cbd(cbd);
 
+    sel->new_offer = true;
     if (!sel->available)
 	return;
 
@@ -3299,12 +3323,19 @@ did_set_clipboard(optset_T *args UNUSED)
 	vim_regfree(clip_exclude_prog);
 	clip_exclude_prog = new_exclude_prog;
 # endif
-# if defined(FEAT_GUI_GTK) && !defined(USE_GTK4)
+# if defined(FEAT_GUI_GTK)
 	if (gui.in_use)
 	{
+#  ifdef USE_GTK4
+	    gui_gtk_update_selection_formats(&clip_plus);
+	    gui_gtk_update_selection_formats(&clip_star);
+#  else
 	    gui_gtk_set_selection_targets((GdkAtom)GDK_SELECTION_PRIMARY);
 	    gui_gtk_set_selection_targets((GdkAtom)clip_plus.gtk_sel_atom);
+#  endif
+#  ifdef FEAT_DND
 	    gui_gtk_set_dnd_targets();
+#  endif
 	}
 # endif
     }
@@ -3547,6 +3578,7 @@ clip_provider_paste(char_u *reg, char_u *provider)
     if (ret == FAIL)
 	goto exit;
     else if (rettv.v_type == VAR_TUPLE
+	    && rettv.vval.v_tuple != NULL
 	    && TUPLE_LEN(rettv.vval.v_tuple) == 2
 	    && TUPLE_ITEM(rettv.vval.v_tuple, 0)->v_type == VAR_STRING
 	    && TUPLE_ITEM(rettv.vval.v_tuple, 1)->v_type == VAR_LIST)
@@ -3555,6 +3587,7 @@ clip_provider_paste(char_u *reg, char_u *provider)
 	lines = TUPLE_ITEM(rettv.vval.v_tuple, 1)->vval.v_list;
     }
     else if (rettv.v_type == VAR_LIST
+	    && rettv.vval.v_list != NULL
 	    && rettv.vval.v_list->lv_len == 2
 	    && rettv.vval.v_list->lv_first->li_tv.v_type == VAR_STRING
 	    && rettv.vval.v_list->lv_first->li_next->li_tv.v_type == VAR_LIST)
@@ -3730,3 +3763,74 @@ dec_clip_provider(void)
 }
 
 #endif // FEAT_CLIPBOARD_PROVIDER
+
+#if defined(FEAT_WAYLAND_CLIPBOARD) || (defined(FEAT_GUI_GTK) && defined(USE_GTK4))
+/*
+ * If "vim" is TRUE, then get the motion type. If "vimenc" is TRUE, then get the
+ * motion type and also convert "*buf". "buf" and "len_store" will be updated to
+ * reflect the actual contents, but should be set beforehand with the initial
+ * contents. Note that if "*tofree" is not NULL, use vim_free() on "*buf",
+ * otherwise use the free func for which "*buf" was allocated with. In both
+ * cases use vim_free() on "*tofree". Returns OK on success and FAIL on failure.
+ */
+    int
+clip_convert_data(
+	char_u	**buf,
+	long	*len_store,
+	int	*motion,
+	bool	vim,
+	bool	vimenc,
+	char_u	**tofree)
+{
+    char_u  *final = *buf;
+    char_u  *enc;
+    long    len = *len_store;
+
+    if (vim && len >= 2)
+    {
+	*motion = *final++;
+	len--;
+    }
+    else if (vimenc && len >= 3)
+    {
+	vimconv_T   conv;
+	int	    convlen;
+
+	// First byte is motion type
+	*motion = *final++;
+	len--;
+
+	// Get encoding of selection
+	enc = final;
+
+	// Skip the encoding type including null terminator in final text
+	final = memchr(final, NUL, len);
+	if (final == NULL)
+	    return FAIL;
+	final++; // Skip NUL
+
+	// Subtract pointers to get length of encoding;
+	len -= final - enc;
+
+	conv.vc_type = CONV_NONE;
+	convert_setup(&conv, enc, p_enc);
+	if (conv.vc_type != CONV_NONE)
+	{
+	   char_u *tmp;
+
+	   convlen = len;
+	   tmp = string_convert(&conv, final, &convlen);
+	   len = convlen;
+	   if (tmp != NULL)
+	   {
+		final = tmp;
+		*tofree = final;
+	   }
+	   convert_setup(&conv, NULL, NULL);
+	}
+    }
+    *buf = final;
+    *len_store = len;
+    return OK;
+}
+#endif

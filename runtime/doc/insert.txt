@@ -1,4 +1,4 @@
-*insert.txt*	For Vim version 9.2.  Last change: 2026 Jun 02
+*insert.txt*	For Vim version 9.2.  Last change: 2026 Oct 25
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -690,7 +690,8 @@ When the popup menu is displayed there are a few more special keys, see
 Note: The keys that are valid in CTRL-X mode are not mapped.  This allows for
 `:map <C-F> <C-X><C-F>` to work (assuming "<" is not in 'cpo').  The key that
 ends CTRL-X mode (any key that is not a valid CTRL-X mode command) is mapped.
-Also, when doing completion with 'complete' mappings apply as usual.
+Also, when doing completion with 'complete' or when completion was started
+with |complete()| mappings apply as usual.
 
 								*E565*
 Note: While completion is active Insert mode can't be used recursively and
@@ -968,8 +969,14 @@ CTRL-X CTRL-F		Search for the first file name that starts with the
 			file name is inserted in front of the cursor.
 			Alphabetic characters and characters in 'isfname'
 			are used to decide which characters are included in
-			the file name.  Note: the 'path' option is not used
-			here (yet).
+			the file name.
+			When 'completeopt' contains "pathopt", the directories
+			in 'path' are searched as well, like with |gf| and
+			|:find|.  A match found in a directory of 'path' is
+			shortened when possible, such that "gf" can find it
+			again.  A file name starting with "/", "./" or "../"
+			is completed as an absolute or relative path to the
+			current directory, without consulting 'path'.
 	CTRL-F	or
 	CTRL-N		Search forwards for next matching file name.  This
 			file name replaces the previous matching file name.
@@ -1263,13 +1270,15 @@ items:
 			|hl-PmenuMatchSel| and |hl-PmenuMatch| highlight
 			attributes in the popup menu to apply cterm and gui
 			properties (with higher priority) like strikethrough
-			to the completion items abbreviation
+			to the completion items abbreviation.
+			The group can be defined later.
 	kind_hlgroup	an additional highlight group specifically for setting
 			the highlight attributes of the completion kind.  When
 			this field is present, it will override the
 			|hl-PmenuKind| highlight group, allowing for the
 			customization of ctermfg and guifg properties for the
-			completion kind
+			completion kind.
+			The group can be defined later.
 	match		See "matches" in |complete_info()|.
 
 All of these except "icase", "equal", "dup" and "empty" must be a string.  If
@@ -1388,7 +1397,6 @@ Vim can display the matches in a simplistic popup menu.
 
 The menu is used when:
 - The 'completeopt' option contains "menu" or "menuone".
-- The terminal supports at least 8 colors.
 - There are at least two matches.  One if "menuone" is used.
 
 The 'pumheight' option can be used to set a maximum height.  The default is to
@@ -1449,6 +1457,22 @@ CTRL-E		  End completion, go back to what was there before selecting a
 		  insert it.
 <Down>		  Select the next match, as if CTRL-N was used, but don't
 		  insert it.
+CTRL-SHIFT-<Up>
+		  Scroll the info popup up one line, when it is shown, see
+		  |complete-popup|.
+		  Note: these CTRL-SHIFT keys need the GUI or a terminal that
+		  reports key modifiers; the Linux console does not.
+CTRL-SHIFT-<Down>
+		  Scroll the info popup down one line.
+CTRL-SHIFT-<PageUp>
+		  Scroll the info popup up one page.
+CTRL-SHIFT-<PageDown>
+		  Scroll the info popup down one page.
+CTRL-SHIFT-P	  Like CTRL-SHIFT-<Up>, scroll the info popup up one line.
+CTRL-SHIFT-N	  Like CTRL-SHIFT-<Down>, scroll the info popup down one line.
+		  Note: CTRL-SHIFT-N and CTRL-SHIFT-P additionally need the
+		  terminal to report modifiers for letter keys, see
+		  |modifyOtherKeys|.
 <Space> or <Tab>  Stop completion without changing the match and insert the
 		  typed character.
 
@@ -1780,9 +1804,9 @@ autoload/syntaxcomplete.vim) to add items.  Looking at the output from
     htmlArg,htmlTag,htmlTagName,javaScriptStatement,javaScriptGlobalObjects
 
 To pick up any JavaScript and HTML keyword syntax groups while editing a PHP
-file, you can use 3 different regexs, one for each language.  Or you can
+file, you can use 3 different regexps, one for each language.  Or you can
 simply restrict the include groups to a particular value, without using
-a regex string: >
+a regexp string: >
     let g:omni_syntax_group_include_php = 'php\w\+,javaScript\w\+,html\w\+'
     let g:omni_syntax_group_include_php = 'phpFunctions,phpMethods'
 <
@@ -2084,27 +2108,38 @@ too long when appending characters a line break is automatically inserted.
 9. Ex insert commands					*inserting-ex*
 
 							*:a* *:append*
-:{range}a[ppend][!]	Insert several lines of text below the specified
-			line.  If the {range} is missing, the text will be
-			inserted after the current line.
+:[range]a[ppend][!]
+{text}
+.
+			Insert several lines of text after the specified line.
+			A line containing only "." terminates the inserted
+			text.
+			If [range] is not given, the text will be inserted
+			after the current line.
 			Adding [!] toggles 'autoindent' for the time this
 			command is executed.
-			This command is not supported in |Vim9| script,
-			because it is too easily confused with a variable
-			name.
+			This command is not supported in |Vim9| script, because
+			it is too easily confused with a variable name.
+			See |ex-text-input|.
 
 							*:i* *:in* *:insert*
-:{range}i[nsert][!]	Insert several lines of text above the specified
-			line.  If the {range} is missing, the text will be
-			inserted before the current line.
+:[range]i[nsert][!]
+{text}
+.
+			Insert several lines of text before the specified
+			line.  A line containing only "." terminates the
+			inserted text.
+			If [range] is not given, the text will be inserted
+			before the current line.
 			Adding [!] toggles 'autoindent' for the time this
 			command is executed.
-			This command is not supported in |Vim9| script,
-			because it is too easily confused with a variable
-			name.
+			This command is not supported in |Vim9| script, because
+			it is too easily confused with a variable name.
+			See |ex-text-input|.
 
-These two commands will keep on asking for lines, until you type a line
-containing only a ".".  Watch out for lines starting with a backslash, see
+							*ex-text-input*
+When the `:append`, `:change` and `:insert` commands are used in a script,
+input lines starting with a backslash are joined to the previous line, see
 |line-continuation|.
 
 Text typed after a "|" command separator is used first.  So the following
@@ -2117,7 +2152,7 @@ appends the following text, after the cursor line: >
 	one
 	two
 <
-In |Ex-mode|, when these commands are used with |:global| or |:vglobal| then
+In |Ex-mode|, when these commands are used with `:global` or `:vglobal` then
 the lines are obtained from the text following the command.  Separate lines
 with a NL escaped with a backslash: >
 	:global/abc/insert\
@@ -2125,8 +2160,8 @@ with a NL escaped with a backslash: >
 	another line
 The final "." is not needed then.
 
-NOTE: ":append" and ":insert" don't work properly in between ":if" and
-":endif", ":for" and ":endfor", ":while" and ":endwhile".
+NOTE: `:append`, `:change` and `:insert` don't work properly in between `:if` and
+`:endif`, `:for` and `:endfor`, `:while` and `:endwhile`.
 
 							*:start* *:startinsert*
 :star[tinsert][!]	Start Insert mode just after executing this command.
@@ -2144,7 +2179,8 @@ NOTE: ":append" and ":insert" don't work properly in between ":if" and
 			Can be used in an autocommand, example: >
 				:au BufEnter scratch stopinsert
 <
-					*replacing-ex* *:startreplace*
+							*replacing-ex*
+							*:startr* *:startreplace*
 :startr[eplace][!]	Start Replace mode just after executing this command.
 			Works just like typing "R" in Normal mode.  When the
 			! is included it acts just like "$R" had been typed
@@ -2154,7 +2190,7 @@ NOTE: ":append" and ":insert" don't work properly in between ":if" and
 			script that the replacement will only start after
 			the function or script is finished.
 
-							*:startgreplace*
+							*:startg* *:startgreplace*
 :startg[replace][!]	Just like |:startreplace|, but use Virtual Replace
 			mode, like with |gR|.
 

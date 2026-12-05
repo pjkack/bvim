@@ -224,6 +224,11 @@ func Test_termwinscroll()
   exe 'set termwinscroll=' . &lines
   let buf = term_start('/bin/sh')
   call TermWait(buf)
+  " Some shells enable a line editor when interactive on a terminal,
+  " which echoes the typed line a second time; "+o" is a no-op on
+  " shells that have none.
+  call feedkeys("set +o emacs\<CR>", 'xt')
+  call TermWait(buf)
   for i in range(1, &lines)
     call feedkeys("echo " . i . "\<CR>", 'xt')
     call WaitForAssert({-> assert_match(string(i), term_getline(buf, term_getcursor(buf)[0] - 1))})
@@ -640,6 +645,29 @@ func Test_term_getcursor()
   call StopShellInTerminal(buf)
 endfunc
 
+" The cursor shape set with t_SH for a terminal window is restored with t_EI
+" when the job ends before a key is typed.
+func Test_term_cursor_shape_restored_after_job_ended()
+  CheckUnix
+  CheckRunVimInTerminal
+
+  let lines =<< trim END
+    let &t_EI = "\e[4 q"
+    let &t_SH = "\e[6 q"
+    term true
+    " Not :sleep, it would notice that the job ended.
+    call system('sleep 0.3')
+  END
+  call writefile(lines, 'XTermCursorShape', 'D')
+  let buf = RunVimInTerminal('-S XTermCursorShape', {'wait_for_ruler': 0})
+
+  " A steady underline, not the steady vertical bar from t_SH.
+  call WaitForAssert({-> assert_equal([0, 2],
+  \ [term_getcursor(buf)[2].blink, term_getcursor(buf)[2].shape])})
+
+  call StopVimInTerminal(buf)
+endfunc
+
 func! s:TermPollAndAssertMatchTitle(term, old_name, new_pattern) abort
   let new_name = ''
   let next_part = ''
@@ -703,12 +731,11 @@ func Test_term_gettty()
   let gettty = term_gettty(buf)
 
   if has('unix') && executable('tty')
-    " Find tty using the tty shell command.
-    call WaitForAssert({-> assert_notequal('', term_getline(buf, 1))})
-    call term_sendkeys(buf, "tty\r")
-    call WaitForAssert({-> assert_notequal('', term_getline(buf, 3))})
-    let tty = term_getline(buf, 2)
-    call assert_equal(tty, gettty)
+    call WaitForAssert({-> assert_match('[$#%>] *$', term_getline(buf, 1))})
+    call term_sendkeys(buf, "tty > Xtty\r")
+    call WaitForAssert({-> assert_true(getfsize('Xtty') > 0)})
+    call assert_equal(gettty, readfile('Xtty')[0])
+    call delete('Xtty')
   endif
 
   let gettty0 = term_gettty(buf, 0)

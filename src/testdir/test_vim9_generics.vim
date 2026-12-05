@@ -2,7 +2,7 @@
 
 import './util/vim9.vim' as v9
 
-" Test for definint a generic function
+" Test for defining a generic function
 def Test_generic_func_definition()
   var lines =<< trim END
     vim9script
@@ -397,6 +397,7 @@ def Test_generic_func_invoke_whitespace_error()
   v9.CheckSourceFailure(lines, "E1202: No white space allowed after '>': <number> ()", 4)
 enddef
 
+" Test for typename() of a value with a type variable type
 def Test_generic_func_typename()
   var lines =<< trim END
     vim9script
@@ -487,6 +488,7 @@ def Test_generic_func_tuple_arg_type()
   v9.CheckSourceSuccess(lines)
 enddef
 
+" Test for using a generic type as the return type
 def Test_generic_func_ret_type()
   var lines =<< trim END
     vim9script
@@ -567,6 +569,7 @@ def Test_generic_func_type_as_argument()
   v9.CheckSourceSuccess(lines)
 enddef
 
+" Test for calling a generic function from itself with other type arguments
 def Test_generic_nested_call()
   var lines =<< trim END
     vim9script
@@ -673,7 +676,7 @@ def Test_generic_failure_in_def_function()
     enddef
     defcompile
   END
-  v9.CheckSourceFailure(lines, 'E1560: Not a generic function', 1)
+  v9.CheckSourceFailure(lines, 'E1560: Not a generic function: <SNR>', 1)
 
   lines =<< trim END
     vim9script
@@ -686,7 +689,7 @@ def Test_generic_failure_in_def_function()
     enddef
     defcompile
   END
-  v9.CheckSourceFailure(lines, 'E119: Not enough arguments for function', 1)
+  v9.CheckSourceFailure(lines, 'E119: Not enough arguments for function: <SNR>', 1)
 
   lines =<< trim END
     vim9script
@@ -725,7 +728,7 @@ def Test_generic_failure_in_def_function()
     enddef
     defcompile
   END
-  v9.CheckSourceFailure(lines, "E1202: No white space allowed after 'number'", 1)
+  v9.CheckSourceFailure(lines, "E1202: No white space allowed after 'number': <number", 1)
 enddef
 
 " Test for using function() to get a generic funcref
@@ -802,7 +805,7 @@ def Test_get_generic_funcref_using_function()
     enddef
     var Fx = function(Fn<number)
   END
-  v9.CheckSourceFailure(lines, 'E1553: Missing comma after type in generic function:', 4)
+  v9.CheckSourceFailure(lines, 'E1553: Missing comma after type in generic function: <number)', 4)
 
   # Get a generic funcref without specifying a type after comma
   lines =<< trim END
@@ -852,8 +855,22 @@ def Test_get_generic_funcref_using_function()
     Fx<string>()
   END
   v9.CheckSourceFailure(lines, 'E15: Invalid expression: "Fx<string>()"', 5)
+
+  # string() and the name of a generic funcref can be used to get it again
+  lines =<< trim END
+    vim9script
+    def Fn<T>(x: T): T
+      return x
+    enddef
+    var F = Fn<number>
+    assert_equal(1, eval(string(F))(1))
+    assert_equal(2, function(get(F, 'name'))(2))
+    assert_equal('func(number): number', typename(eval(string(F))))
+  END
+  v9.CheckSourceSuccess(lines)
 enddef
 
+" Test for using function() with the name of a generic function in a string
 def Test_generic_funcref_string()
   var lines =<< trim END
     vim9script
@@ -1211,7 +1228,7 @@ def Test_generic_obj_method()
     var a = A.new()
     a.Fn<>()
   END
-  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function '<>()'"])
+  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function 'Fn'"])
 
   lines =<< trim END
     vim9script
@@ -1247,7 +1264,7 @@ def Test_generic_obj_method()
     var a = A.new()
     a.Fn()
   END
-  v9.CheckSourceFailure(lines, "E1559: Type arguments missing for generic function", 8)
+  v9.CheckSourceFailure(lines, "E1559: Type arguments missing for generic function 'Fn'", 8)
 
   lines =<< trim END
     vim9script
@@ -1262,6 +1279,7 @@ def Test_generic_obj_method()
   v9.CheckSourceFailure(lines, 'E1560: Not a generic function: Fn', 8)
 enddef
 
+" Test for calling a generic object method from a def function
 def Test_generic_obj_method_call_from_another_method()
   var lines =<< trim END
     vim9script
@@ -1295,7 +1313,7 @@ def Test_generic_obj_method_call_from_another_method()
     enddef
     defcompile
   END
-  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function '<>()'"])
+  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function 'Fn'"])
 
   lines =<< trim END
     vim9script
@@ -1343,7 +1361,7 @@ def Test_generic_obj_method_call_from_another_method()
     enddef
     defcompile
   END
-  v9.CheckSourceFailure(lines, "E1559: Type arguments missing for generic function", 2)
+  v9.CheckSourceFailure(lines, "E1559: Type arguments missing for generic function 'Fn'", 2)
 
   lines =<< trim END
     vim9script
@@ -1476,7 +1494,7 @@ def Test_generic_class_method()
     endclass
     A.Fn<>()
   END
-  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function '<>()'"])
+  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function 'Fn'"])
 
   lines =<< trim END
     vim9script
@@ -1523,6 +1541,7 @@ def Test_generic_class_method()
   v9.CheckSourceFailure(lines, 'E1560: Not a generic function: Fn', 7)
 enddef
 
+" Test for calling a generic class method from a def function
 def Test_generic_class_method_call_from_another_method()
   var lines =<< trim END
     vim9script
@@ -1554,7 +1573,7 @@ def Test_generic_class_method_call_from_another_method()
     enddef
     defcompile
   END
-  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function '<>()'"])
+  v9.CheckSourceFailureList(lines, ["E1555: Empty type list specified for generic function 'Fn'"])
 
   lines =<< trim END
     vim9script
@@ -1745,7 +1764,7 @@ def Test_generic_funcref_use_from_def_method()
     enddef
     defcompile
   END
-  v9.CheckSourceFailure(lines, 'E1560: Not a generic function', 1)
+  v9.CheckSourceFailure(lines, 'E1560: Not a generic function: <SNR>', 1)
 
   # Call a generic funcref using a different argument type
   lines =<< trim END
@@ -1821,6 +1840,31 @@ def Test_generic_nested_def()
     F1<number, number, number>()
   END
   v9.CheckSourceSuccess(lines)
+
+  # Nested generic function in a loop and used after the outer function
+  # returned
+  lines =<< trim END
+    vim9script
+    def Outer(): list<any>
+      var n = 10
+      var res = []
+      for i in [1, 2]
+        def Inner<T>(x: T): list<any>
+          return [x, n]
+        enddef
+        res->add(Inner<number>(i))
+      endfor
+      def Last<T>(x: T): list<any>
+        return [x, n]
+      enddef
+      res->add(Last<string>)
+      return res
+    enddef
+    var r = Outer()
+    assert_equal([[1, 10], [2, 10]], r[: 1])
+    assert_equal(['a', 10], r[2]('a'))
+  END
+  v9.CheckSourceSuccess(lines)
 enddef
 
 " Test for type substitution in a generic function call.  Only the generic types
@@ -1836,6 +1880,69 @@ def Test_generic_type_substitution()
   v9.CheckSourceSuccess(lines)
 enddef
 
+" Test for an enum, an interface, a type alias and void as a type argument
+def Test_generic_func_type_arg_kinds()
+  var lines =<< trim END
+    vim9script
+    interface I
+    endinterface
+    class C implements I
+    endclass
+    class D
+    endclass
+    enum E
+      Yes, No
+    endenum
+    type A = list<number>
+    def Id<T>(x: T): T
+      return x
+    enddef
+    def Fn()
+      assert_equal(E.No, Id<E>(E.No))
+      assert_equal('object<C>', typename(Id<I>(C.new())))
+      assert_equal([1], Id<A>([1]))
+      assert_fails('Id<A>(["x"])', 'E1013: Argument 1: type mismatch, expected list<number> but got list<string>')
+      assert_fails('Id<C>(D.new())', 'E1013: Argument 1: type mismatch, expected object<C> but got object<D>')
+    enddef
+    Fn()
+    assert_equal(E.Yes, Id<E>(E.Yes))
+    assert_fails('Id<I>(D.new())', 'E1013: Argument 1: type mismatch, expected object<I> but got object<D>')
+  END
+  v9.CheckSourceSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    def Id<T>(x: T): T
+      return x
+    enddef
+    Id<void>(1)
+  END
+  v9.CheckSourceFailure(lines, 'E1330: Invalid type used in variable declaration: void', 5)
+enddef
+
+" Test for a type variable used outside its generic function or as a value
+def Test_generic_type_var_scope()
+  var lines =<< trim END
+    vim9script
+    def Fn<T>(x: T): T
+      return x
+    enddef
+    var y: T = 1
+  END
+  v9.CheckSourceFailure(lines, 'E1010: Type not recognized: T', 5)
+
+  lines =<< trim END
+    vim9script
+    class C
+    endclass
+    def Fn<T>(x: any): bool
+      return instanceof(x, T)
+    enddef
+    Fn<C>(C.new())
+  END
+  v9.CheckSourceFailure(lines, 'E1001: Variable not found: T', 1)
+enddef
+
 " Test for a global generic function g:MyFunc<T>
 def Test_generic_global_function()
   var lines =<< trim END
@@ -1849,6 +1956,27 @@ def Test_generic_global_function()
       assert_equal(['a', 'b'], g:Fn1<list<string>>(['a', 'b']))
     enddef
     Foo()
+    delfunction g:Fn1
+  END
+  v9.CheckSourceSuccess(lines)
+
+  # A funcref by name uses the function defined when it is called
+  lines =<< trim END
+    vim9script
+    def g:GenRedef<T>(a: T): T
+      return a
+    enddef
+    var F = g:GenRedef<number>
+    def! g:GenRedef<T, U>(a: T): T
+      return a
+    enddef
+    assert_fails('F(1)', "E1557: Not enough types specified for generic function 'GenRedef'")
+    def! g:GenRedef(a: number): number
+      return a + 1
+    enddef
+    assert_fails('F(1)', 'E1560: Not a generic function: GenRedef')
+    assert_equal(2, g:GenRedef(1))
+    delfunction g:GenRedef
   END
   v9.CheckSourceSuccess(lines)
 enddef
@@ -1871,9 +1999,6 @@ def Test_generic_function_call_nested()
     assert_equal(".", Id_<string>("."))
     assert_equal(0, Id_<number>(0))
     assert_equal(false, Id_<bool>(false))
-    assert_equal(false, Id_<bool>(false))
-    assert_equal(0, Id_<number>(0))
-    assert_equal(".", Id_<string>("."))
     assert_equal([], Test.new().Id<any>([]))
     assert_equal(".", Test.new().Id<string>("."))
     assert_equal(0, Test.new().Id<number>(0))
@@ -1987,7 +2112,7 @@ def Test_generic_import()
 
     Foo.Foobar<string>()
   END
-  v9.CheckSourceFailure(lines, "E1560: Not a generic function", 4)
+  v9.CheckSourceFailure(lines, "E1560: Not a generic function: <SNR>", 4)
 
   lines =<< trim END
     vim9script
@@ -2022,7 +2147,8 @@ def Test_generic_import()
   # Source the script twice
   lines =<< trim END
     vim9script
-    export def Fn<A>(a: list<A>)
+    export def Fn<A>(a: list<A>): list<A>
+      return a
     enddef
   END
   writefile(lines, 'Ximport_generic_2.vim', 'D')
@@ -2031,13 +2157,32 @@ def Test_generic_import()
     vim9script
     import "./Ximport_generic_2.vim" as Foo
 
-    Foo.Fn<list<dict<any>>>([[{}]])
+    assert_equal([[{}]], Foo.Fn<list<dict<any>>>([[{}]]))
   END
-  :new
-  setline(1, lines)
-  :source
-  :source
-  :bw!
+  v9.CheckSourceSuccess(lines)
+  v9.CheckSourceSuccess(lines)
+
+  # A compiled call of an imported generic function still works after the
+  # script that exports it is sourced again.
+  lines =<< trim END
+    vim9script
+    export def Fn<T>(x: T): T
+      return x
+    enddef
+  END
+  writefile(lines, 'Ximport_generic_3.vim', 'D')
+  lines =<< trim END
+    vim9script
+    import "./Ximport_generic_3.vim" as Foo
+    def g:UseGeneric(): number
+      return Foo.Fn<number>(5)
+    enddef
+  END
+  v9.CheckSourceSuccess(lines)
+  assert_equal(5, g:UseGeneric())
+  source Ximport_generic_3.vim
+  assert_equal(5, g:UseGeneric())
+  delfunction g:UseGeneric
 enddef
 
 " Test for disassembling a generic function
@@ -2110,7 +2255,7 @@ def Test_generic_function_disassemble()
     enddef
     disassemble Fn<number>
   END
-  v9.CheckScriptFailure(lines, 'E1560: Not a generic function:', 4)
+  v9.CheckScriptFailure(lines, 'E1560: Not a generic function: Fn', 4)
 
   lines =<< trim END
     vim9script
@@ -2261,7 +2406,7 @@ def Test_generic_disassemble_generic_obj_method()
     endclass
     disassemble Foo.Fn<number>
   END
-  v9.CheckScriptFailure(lines, 'E1560: Not a generic function:', 6)
+  v9.CheckScriptFailure(lines, 'E1560: Not a generic function: Fn', 6)
 
   lines =<< trim END
     vim9script
@@ -2381,7 +2526,7 @@ def Test_generic_disassemble_generic_class_method()
     endclass
     disassemble Foo.Fn<number>
   END
-  v9.CheckScriptFailure(lines, 'E1560: Not a generic function:', 6)
+  v9.CheckScriptFailure(lines, 'E1560: Not a generic function: Fn', 6)
 
   lines =<< trim END
     vim9script
@@ -2434,7 +2579,6 @@ def Test_generic_disassemble_variable()
     enddef
 
     var Fn = Foo<string>
-    disassemble Fn
     g:instr = execute('disassemble Fn')
   END
   v9.CheckScriptSuccess(lines)
@@ -2446,6 +2590,31 @@ def Test_generic_disassemble_variable()
   unlet g:instr
 enddef
 
+" Disassemble a generic function using a type variable with the same name as
+" a type alias defined after the function
+def Test_generic_disassemble_type_var_name_defined_later()
+  var lines =<< trim END
+    vim9script
+    def Foo<T>(): T
+      var y: T = g:val
+      return y
+    enddef
+    type T = string
+    g:instr = execute('disassemble Foo<number>')
+  END
+  v9.CheckScriptSuccess(lines)
+  assert_match('<SNR>\d\+_Foo<number>\_s*' ..
+    'var y: T = g:val\_s*' ..
+    '0 LOADG g:val\_s*' ..
+    '1 CHECKTYPE number stack\[-1\]\_s*' ..
+    '2 STORE $0\_s*' ..
+    'return y\_s*' ..
+    '3 LOAD $0\_s*' ..
+    '4 RETURN', g:instr)
+  unlet g:instr
+enddef
+
+" Test for a type variable name that is already used
 def Test_generic_duplicate_names()
   var lines =<< trim END
     vim9script
@@ -2505,6 +2674,65 @@ def Test_generic_duplicate_names()
     enddef
   END
   v9.CheckScriptFailure(lines, 'E1041: Redefining script item: "I"', 7)
+enddef
+
+" Test for a type alias or class with the name of a type variable, defined
+" after the generic function
+def Test_generic_type_var_name_defined_later()
+  var lines =<< trim END
+    vim9script
+    def Fn<T>(x: T): T
+      var y: T = x
+      return <T>y
+    enddef
+    type T = string
+    assert_equal(3, Fn<number>(3))
+    assert_equal('abc', Fn<string>('abc'))
+    var s: T = 'xyz'
+    assert_equal('xyz', s)
+  END
+  v9.CheckScriptSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    def Fn<T>(x: T): T
+      var y: T = x
+      return y
+    enddef
+    class T
+    endclass
+    assert_equal(3, Fn<number>(3))
+  END
+  v9.CheckScriptSuccess(lines)
+
+  # type variable used in a lambda in the generic function
+  lines =<< trim END
+    vim9script
+    def Fn<T>(x: T): T
+      var F = (): T => {
+        var y: T = x
+        return y
+      }
+      return F()
+    enddef
+    type T = string
+    assert_equal(3, Fn<number>(3))
+  END
+  v9.CheckScriptSuccess(lines)
+
+  # type variable of a generic method
+  lines =<< trim END
+    vim9script
+    class A
+      def Fn<T>(x: T): T
+        var y: T = x
+        return y
+      enddef
+    endclass
+    type T = string
+    assert_equal(3, A.new().Fn<number>(3))
+  END
+  v9.CheckScriptSuccess(lines)
 enddef
 
 " Test for nested generic functions
@@ -2707,7 +2935,7 @@ def Test_generic_function_use_in_call_function_as_string()
     enddef
     call("Fn<number,>", [])
   END
-  v9.CheckSourceFailure(lines, "E1069: White space required after ','", 4)
+  v9.CheckSourceFailure(lines, "E1069: White space required after ',': <number,>", 4)
 
   # Test for missing types
   lines =<< trim END
@@ -2732,7 +2960,7 @@ def Test_generic_function_use_in_call_function_as_string()
     enddef
     call("Fn<number>", [])
   END
-  v9.CheckSourceFailure(lines, 'E1560: Not a generic function', 4)
+  v9.CheckSourceFailure(lines, 'E1560: Not a generic function: <SNR>', 4)
 enddef
 
 " Test for using a generic function in call() as a string in a method
@@ -2843,7 +3071,7 @@ def Test_generic_use_in_call_func_as_string_in_method()
     enddef
     Foo()
   END
-  v9.CheckSourceFailure(lines, "E1069: White space required after ','", 1)
+  v9.CheckSourceFailure(lines, "E1069: White space required after ',': <number,>", 1)
 
   # Test for missing types
   lines =<< trim END
@@ -2877,7 +3105,7 @@ def Test_generic_use_in_call_func_as_string_in_method()
     enddef
     Foo()
   END
-  v9.CheckSourceFailure(lines, 'E1560: Not a generic function', 1)
+  v9.CheckSourceFailure(lines, 'E1560: Not a generic function: <SNR>', 1)
 enddef
 
 " Test for using a generic function in call() as a funcref
@@ -2961,7 +3189,7 @@ def Test_generic_function_use_in_call_function_as_funcref()
     enddef
     call(Fn<number,>, [])
   END
-  v9.CheckSourceFailure(lines, "E1069: White space required after ','", 4)
+  v9.CheckSourceFailure(lines, "E1069: White space required after ',': <number,>, [])", 4)
 
   # Test for missing types
   lines =<< trim END
@@ -2986,7 +3214,7 @@ def Test_generic_function_use_in_call_function_as_funcref()
     enddef
     call(Fn<number>, [])
   END
-  v9.CheckSourceFailure(lines, 'E1560: Not a generic function', 4)
+  v9.CheckSourceFailure(lines, 'E1560: Not a generic function: Fn', 4)
 enddef
 
 " Test for using a generic function with the :call command
@@ -3072,7 +3300,7 @@ def Test_generic_function_use_call_cmd()
     enddef
     call Fn<number,>()
   END
-  v9.CheckSourceFailure(lines, "E1069: White space required after ','", 4)
+  v9.CheckSourceFailure(lines, "E1069: White space required after ',': <number,>()", 4)
 
   # Test for missing types
   lines =<< trim END
@@ -3097,9 +3325,54 @@ def Test_generic_function_use_call_cmd()
     enddef
     call Fn<number>()
   END
-  v9.CheckSourceFailure(lines, 'E1560: Not a generic function', 4)
+  v9.CheckSourceFailure(lines, 'E1560: Not a generic function: <SNR>', 4)
 enddef
 
+" Test for :defer with a generic function and for catching run-time errors
+" of a generic function call in a :def function
+def Test_generic_func_defer_and_errors()
+  var lines =<< trim END
+    vim9script
+    var calls: list<string>
+    def g:DeferGen<T>(x: T)
+      calls->add(typename(x))
+    enddef
+    def Fn()
+      defer g:DeferGen<number>(1)
+      defer g:DeferGen<list<string>>(['a'])
+    enddef
+    Fn()
+    assert_equal(['list<string>', 'number'], calls)
+
+    def DeferNoTypes()
+      defer g:DeferGen(2)
+    enddef
+    assert_fails('DeferNoTypes()', "E1559: Type arguments missing for generic function 'DeferGen'")
+    def DeferWrongType()
+      defer g:DeferGen<number>('x')
+    enddef
+    assert_fails('DeferWrongType()', 'E1013: Argument 1: type mismatch, expected number but got string')
+
+    def Caught(): list<string>
+      var res: list<string>
+      try
+        call('g:DeferGen', [3])
+      catch /E1559:/
+        res->add('caught')
+      finally
+        res->add('finally')
+      endtry
+      silent! call('g:DeferGen<number, string>', [4])
+      res->add('after silent')
+      return res
+    enddef
+    assert_equal(['caught', 'finally', 'after silent'], Caught())
+    delfunction g:DeferGen
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for using a generic function as the sort() callback
 def Test_generic_function_with_sort()
   var lines =<< trim END
     vim9script
@@ -3157,7 +3430,131 @@ def Test_generic_function_with_sort()
     Foo()
   END
   v9.CheckSourceSuccess(lines)
+  delfunction g:CompareByLength
 enddef
+
+" Test for using a generic function as a callback and in a partial
+def Test_generic_function_as_callback()
+  var lines =<< trim END
+    vim9script
+    def Add<T>(a: T, b: T): T
+      return a + b
+    enddef
+    def IsEven<T>(idx: number, v: T): bool
+      return v % 2 == 0
+    enddef
+    def TypeOf<T>(idx: number, v: T): string
+      return typename(v)
+    enddef
+    assert_equal(['number', 'number'], map([1, 2], TypeOf<number>))
+    assert_equal([2, 4], filter([1, 2, 3, 4], IsEven<number>))
+    assert_fails('map([1, 2], TypeOf<string>)', 'E1013: Argument 2: type mismatch, expected string but got number')
+    assert_equal(15, function('Add<number>', [10])(5))
+    assert_equal(15, funcref('Add<number>', [10])(5))
+    assert_equal(15, funcref(Add<number>, [10])(5))
+    assert_equal([1, 2], funcref('Add<list<number>>', [[1]])([2]))
+    assert_fails("funcref('Add<number>', [10])('x')", 'E1013: Argument 2: type mismatch, expected number but got string')
+
+    def Fn(): list<any>
+      var P = function(Add<number>, [10])
+      return [P(6), map([1], TypeOf<number>), filter([1, 2], IsEven<number>)]
+    enddef
+    assert_equal([16, ['number'], [2]], Fn())
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for calling a generic funcref through a variable of type any and for
+" passing null values for a type variable
+def Test_generic_funcref_any_and_null()
+  var lines =<< trim END
+    vim9script
+    def Twice<T>(x: T): list<T>
+      return [x, x]
+    enddef
+    var F: any = Twice<number>
+    assert_equal([1, 1], F(1))
+    assert_fails('F("x")', 'E1013: Argument 1: type mismatch, expected number but got string')
+    def Fn(): list<number>
+      var G: any = Twice<number>
+      return G(2)
+    enddef
+    assert_equal([2, 2], Fn())
+    def FnBad()
+      var G: any = Twice<number>
+      G('x')
+    enddef
+    assert_fails('FnBad()', 'E1013: Argument 1: type mismatch, expected number but got string')
+
+    assert_true(Twice<list<number>>(null_list)[0] == null)
+    assert_true(Twice<string>(null_string)[1] == null)
+    assert_true(Twice<dict<number>>(null_dict)[0] == null)
+    assert_fails('Twice<number>(null)', 'E1013: Argument 1: type mismatch, expected number but got special')
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for sourcing a script that defines a generic function again: a funcref
+" to it by name and a compiled call use the new definition
+def Test_generic_func_script_reload()
+  var lines =<< trim END
+    vim9script
+    def Gen<T>(x: T): list<T>
+      return BODY
+    enddef
+    g:GenRef = Gen<number>
+    def g:UseGen(): list<number>
+      return Gen<number>(3)
+    enddef
+  END
+  writefile(mapnew(lines, (_, v) => substitute(v, 'BODY', '[x]', '')), 'XgenReload.vim', 'D')
+  source XgenReload.vim
+  var F = g:GenRef
+  assert_equal([1], F(1))
+  assert_equal([3], g:UseGen())
+
+  writefile(mapnew(lines, (_, v) => substitute(v, 'BODY', '[x, x]', '')), 'XgenReload.vim')
+  source XgenReload.vim
+  assert_equal([1, 1], F(1))
+  assert_equal([1, 1], g:GenRef(1))
+  assert_equal([3, 3], g:UseGen())
+  unlet g:GenRef
+  delfunction g:UseGen
+enddef
+
+" Generic functions are Vim9 script only: a legacy script cannot define one or
+" call one with type arguments
+func Test_generic_func_in_legacy_script()
+  let lines =<< trim END
+    def g:LegacyGen<T>(x: T): T
+      return x
+    enddef
+  END
+  call v9.CheckSourceFailure(lines, "E124: Missing '(': g:LegacyGen<T>(x: T): T", 1)
+  call assert_false(exists('*g:LegacyGen'))
+
+  let lines =<< trim END
+    func LegacyGen2<T>(x)
+    endfunc
+  END
+  call v9.CheckSourceFailure(lines, "E124: Missing '(': LegacyGen2<T>(x)", 1)
+
+  let lines =<< trim END
+    vim9script
+    def g:LegacyGen<T>(x: T): T
+      return x
+    enddef
+  END
+  call v9.CheckSourceSuccess(lines)
+  call assert_fails('echo g:LegacyGen<number>(1)', 'E121: Undefined variable: g:LegacyGen')
+  call assert_fails('call g:LegacyGen<number>(1)', 'E117: Unknown function: g:LegacyGen<number>')
+  call assert_fails('echo call("g:LegacyGen<number>", [1])', 'E117: Unknown function: g:LegacyGen<number>')
+  call assert_fails('echo g:LegacyGen(1)', "E1559: Type arguments missing for generic function 'LegacyGen'")
+  " a Vim9 command in a legacy script can call it
+  vim9cmd assert_equal(7, g:LegacyGen<number>(7))
+  vim9cmd assert_equal(8, call('g:LegacyGen<number>', [8]))
+  delfunction g:LegacyGen
+endfunc
 
 " Test for using a generic type in the return value of a function.
 def Test_generic_function_func_ret_val()
@@ -3173,7 +3570,7 @@ def Test_generic_function_func_ret_val()
     const F: func(number): number = Id<number>()
     var G: func(number): number
     G = Id<func>()(F)
-    assert_equal(true, typename(F) == typename(G))
+    assert_equal('func(number): number', typename(G))
     assert_equal(456, G(456))
 
     G = Id<func(number): number>()(F)
@@ -3194,7 +3591,7 @@ def Test_generic_function_func_ret_val()
       const F: func(number): number = Id<number>()
       var G: func(number): number
       G = Id<func>()(F)
-      assert_equal(true, typename(F) == typename(G))
+      assert_equal('func(number): number', typename(G))
       assert_equal(456, G(456))
 
       G = Id<func(number): number>()(F)
@@ -3418,6 +3815,691 @@ def Test_generic_abstract_method_override_fails()
   v9.CheckSourceFailure(lines, 'E1434: Mismatched number of type variables for generic method  "Fn" in class "A"', 11)
 enddef
 
+" Test for a dict type using a type variable in a generic function
+def Test_generic_func_dict_type()
+  var lines =<< trim END
+    vim9script
+    def Fn<T>(d: dict<T>): dict<T>
+      return d
+    enddef
+    assert_equal('func(dict<number>): dict<number>', typename(Fn<number>))
+    assert_equal({a: 'x'}, Fn<string>({a: 'x'}))
+    def Foo()
+      assert_equal({a: 1}, Fn<number>({a: 1}))
+    enddef
+    Foo()
+  END
+  v9.CheckSourceSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    def Fn<T>(d: dict<T>)
+    enddef
+    Fn<number>({a: 'x'})
+  END
+  v9.CheckSourceFailure(lines, 'E1013: Argument 1: type mismatch, expected dict<number> but got dict<string>', 4)
+
+  lines =<< trim END
+    vim9script
+    def Fn<T>(d: dict<T>)
+    enddef
+    def Foo()
+      Fn<string>({a: 1})
+    enddef
+    Foo()
+  END
+  v9.CheckSourceFailure(lines, 'E1013: Argument 1: type mismatch, expected dict<string> but got dict<number>', 1)
+enddef
+
+" Test for a type cast using a type variable in a lambda in a generic function
+def Test_generic_type_cast_in_lambda()
+  var lines =<< trim END
+    vim9script
+    g:X = 1
+    def Fn<T>(): func
+      return () => <T>g:X
+    enddef
+    def Fn2<T>(): func
+      return () => [<list<T>>[g:X]]
+    enddef
+    assert_equal(1, Fn<number>()())
+    assert_equal([[1]], Fn2<number>()())
+    assert_fails('Fn<string>()()', 'E1012: Type mismatch; expected string but got number')
+
+    # the type is not checked when the expression is skipped
+    assert_equal(2, false ? <nosuch>1 : 2)
+    unlet g:X
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for the type arguments of a generic method inherited from the parent
+" class
+def Test_generic_inherited_method_type_args()
+  var lines =<< trim END
+    vim9script
+    class P
+      def Id<U>(x: U): U
+        return x
+      enddef
+    endclass
+    class C extends P
+    endclass
+    assert_equal(3, C.new().Id<number>(3))
+    C.new().Id<number>('str')
+  END
+  v9.CheckSourceFailure(lines, 'E1013: Argument 1: type mismatch, expected number but got string', 10)
+
+  lines =<< trim END
+    vim9script
+    class P
+      def Id<U>(x: U): U
+        return x
+      enddef
+    endclass
+    class C extends P
+    endclass
+    def Fn()
+      var n: number = C.new().Id<number>('abc')
+    enddef
+    defcompile Fn
+  END
+  v9.CheckSourceFailure(lines, 'E1013: Argument 1: type mismatch, expected number but got string', 1)
+enddef
+
+" Test for calling a generic method with type arguments in a def function
+" through an interface or a parent class.  The method of the object class is
+" called with the same type arguments.
+def Test_generic_method_call_through_interface()
+  var lines =<< trim END
+    vim9script
+    interface I
+      def Fn<T>(t: T): list<T>
+      def Conv<U>(x: any): U
+    endinterface
+    class A implements I
+      def Fn<T>(t: T): list<T>
+        return [t]
+      enddef
+      def Conv<U>(x: any): U
+        return x
+      enddef
+    endclass
+    class P
+      def Fn<T>(t: T): list<T>
+        return [t, t]
+      enddef
+    endclass
+    class C extends P
+      def Fn<X>(t: X): list<X>
+        return [t, t, t]
+      enddef
+    endclass
+
+    def UseI(i: I): list<any>
+      var l: list<string> = i.Fn<string>('a')
+      return [l, typename(l), i.Conv<number>(3)]
+    enddef
+    def UseP(p: P): list<any>
+      var l: list<number> = p.Fn<number>(1)
+      return [l, typename(l)]
+    enddef
+    assert_equal([['a'], 'list<string>', 3], UseI(A.new()))
+    assert_equal([[1, 1], 'list<number>'], UseP(P.new()))
+    assert_equal([[1, 1, 1], 'list<number>'], UseP(C.new()))
+    assert_match('METHODCALL I.Fn<string>(argc 1)',
+          execute('disassemble UseI'))
+    assert_match('METHODCALL P.Fn<number>(argc 1)',
+          execute('disassemble UseP'))
+  END
+  v9.CheckSourceSuccess(lines)
+
+  # The return type is checked with the type arguments of the call
+  lines =<< trim END
+    vim9script
+    interface I
+      def Conv<U>(x: any): U
+    endinterface
+    class A implements I
+      def Conv<U>(x: any): U
+        return x
+      enddef
+    endclass
+    def Fn(i: I): any
+      var s: string = i.Conv<string>(5)
+      return s
+    enddef
+    Fn(A.new())
+  END
+  v9.CheckSourceFailure(lines, 'E1012: Type mismatch; expected string but got number', 1)
+
+  # The same call is used with objects of different classes
+  lines =<< trim END
+    vim9script
+    interface I
+      def Fn<T>(t: T): list<T>
+    endinterface
+    class A implements I
+      def Fn<T>(t: T): list<T>
+        return [t]
+      enddef
+    endclass
+    class B implements I
+      def Fn<T>(t: T): list<T>
+        return [t, t]
+      enddef
+    endclass
+    class C extends B
+    endclass
+    def Fn(l: list<I>): list<any>
+      var res = []
+      for i in l
+        var r: list<string> = i.Fn<string>('a')
+        res->add(r)
+      endfor
+      return res
+    enddef
+    var objs: list<I> = [A.new(), A.new(), B.new(), C.new(), A.new()]
+    assert_equal([['a'], ['a'], ['a', 'a'], ['a', 'a'], ['a']], Fn(objs))
+    assert_equal([['a', 'a'], ['a']], Fn([B.new(), A.new()]))
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for using a nested generic function with type arguments
+def Test_generic_nested_func_type_args()
+  var lines =<< trim END
+    vim9script
+    def Fn()
+      def Inner<U>(u: U): string
+        return typename(u)
+      enddef
+      assert_equal('number', Inner<number>(5))
+      assert_equal('string', Inner<string>('a'))
+      Inner<number>('x')
+    enddef
+    Fn()
+  END
+  v9.CheckSourceFailure(lines, 'E1013: Argument 1: type mismatch, expected number but got string', 6)
+
+  # Recursive call of a nested generic function
+  lines =<< trim END
+    vim9script
+    def Fn(): number
+      def Fact<U>(n: U): U
+        return n <= 1 ? 1 : n * Fact<U>(n - 1)
+      enddef
+      return Fact<number>(5)
+    enddef
+    assert_equal(120, Fn())
+  END
+  v9.CheckSourceSuccess(lines)
+
+  # Using a nested generic function in a lambda and in a nested function
+  lines =<< trim END
+    vim9script
+    def Fn(): list<any>
+      var sfx = '1'
+      def Inner<U>(u: U): string
+        return typename(u) .. sfx
+      enddef
+      def Fact<U>(n: U): U
+        return n <= 1 ? 2 : n * Fact<U>(n - 1)
+      enddef
+      var L1 = () => Inner<number>(5)
+      var L2 = () => () => Inner<string>('a')
+      def Inner2(): string
+        return Inner<bool>(true)
+      enddef
+      var L3 = () => Inner<list<number>>
+      var L4 = () => Fact<number>(4)
+      sfx = '2'
+      return [L1, L2, Inner2, L3, L4]
+    enddef
+    var l = Fn()
+    assert_equal('number2', l[0]())
+    assert_equal('string2', l[1]()())
+    assert_equal('bool2', l[2]())
+    assert_equal('list<number>2', l[3]()([1]))
+    assert_equal(48, l[4]())
+    assert_fails('l[3]()("a")', 'E1013: Argument 1: type mismatch, expected list<number> but got string')
+  END
+  v9.CheckSourceSuccess(lines)
+
+  # The type variable cannot have the name of the function
+  lines =<< trim END
+    vim9script
+    def Fn()
+      def Inner<A, Inner>(x: Inner): Inner
+        return x
+      enddef
+    enddef
+    defcompile Fn
+  END
+  v9.CheckSourceFailure(lines, 'E1041: Redefining script item: "Inner"', 1)
+
+  lines =<< trim END
+    vim9script
+    def Fn()
+      def Inner<Inn, InnerX>(x: Inn): Inn
+        return x
+      enddef
+      assert_equal(3, Inner<number, string>(3))
+    enddef
+    Fn()
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for implementing an interface generic method with a method that has a
+" different number of type variables
+def Test_generic_interface_method_type_var_count()
+  var lines =<< trim END
+    vim9script
+
+    interface I
+      def Fn<T>(t: T): T
+    endinterface
+
+    class A implements I
+      def Fn(t: number): number
+        return t
+      enddef
+    endclass
+  END
+  v9.CheckSourceFailure(lines, 'E1438: Number of type variables of method "Fn" differs from interface "I"', 11)
+
+  lines =<< trim END
+    vim9script
+
+    interface I
+      def Fn(t: number): number
+    endinterface
+
+    class A implements I
+      def Fn<T>(t: T): T
+        return t
+      enddef
+    endclass
+  END
+  v9.CheckSourceFailure(lines, 'E1438: Number of type variables of method "Fn" differs from interface "I"', 11)
+
+  lines =<< trim END
+    vim9script
+
+    interface I
+      def Fn<T>(t: T): T
+    endinterface
+
+    class A implements I
+      def Fn<X, Y>(t: X): X
+        return t
+      enddef
+    endclass
+  END
+  v9.CheckSourceFailure(lines, 'E1438: Number of type variables of method "Fn" differs from interface "I"', 11)
+
+  # The method is inherited from the parent class
+  lines =<< trim END
+    vim9script
+
+    interface I
+      def Fn<T>(t: T): T
+    endinterface
+
+    class A
+      def Fn<X, Y>(t: X): X
+        return t
+      enddef
+    endclass
+
+    class B extends A implements I
+    endclass
+  END
+  v9.CheckSourceFailure(lines, 'E1438: Number of type variables of method "Fn" differs from interface "I"', 14)
+
+  # Same number of type variables with different names
+  lines =<< trim END
+    vim9script
+
+    interface I
+      def Fn<T>(t: T): T
+      def Fn2<A, B>(a: A, b: B): B
+    endinterface
+
+    class A implements I
+      def Fn<U>(t: U): U
+        return t
+      enddef
+      def Fn2<X, Y>(a: X, b: Y): Y
+        return b
+      enddef
+    endclass
+
+    var i: I = A.new()
+    assert_equal(3, i.Fn<number>(3))
+    assert_equal('b', i.Fn2<number, string>(1, 'b'))
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for garbage collection with a nested generic function used in a closure
+func Test_generic_nested_func_garbagecollect()
+  let lines =<< trim END
+    vim9script
+    def Fn(): list<any>
+      var sfx = ['1']
+      def Inner<U>(u: U): string
+        return typename(u) .. sfx[0]
+      enddef
+      def Fact<U>(n: U): U
+        return n <= 1 ? 2 : n * Fact<U>(n - 1)
+      enddef
+      var L1 = () => Inner<number>(5)
+      var L2 = () => () => Inner<string>('a')
+      var L3 = () => Inner<list<number>>
+      var L4 = () => Fact<number>(4)
+      sfx = ['2']
+      return [L1, L2, L3, L4]
+    enddef
+    var l = Fn()
+    test_garbagecollect_now()
+    assert_equal('number2', l[0]())
+    var L = l[1]()
+    test_garbagecollect_now()
+    assert_equal('string2', L())
+    var F = l[2]()
+    l = []
+    test_garbagecollect_now()
+    assert_equal('list<number>2', F([1]))
+    assert_equal(48, Fn()[3]())
+  END
+  call v9.CheckSourceSuccess(lines)
+endfunc
+
+" Test for a block lambda using the type variables of the generic function in
+" the argument types and the return type
+def Test_generic_block_lambda_arg_types()
+  var lines =<< trim END
+    vim9script
+    def Fn<T>(v: T): T
+      var L = (x: T): T => {
+        return x
+      }
+      return L(v)
+    enddef
+    assert_equal(3, Fn<number>(3))
+    assert_equal('a', Fn<string>('a'))
+    def Fn2<T>(v: T): list<T>
+      var L = (x: list<T>): list<T> => {
+        return x
+      }
+      return L([v])
+    enddef
+    assert_equal([4], Fn2<number>(4))
+  END
+  v9.CheckSourceSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    def Fn<T>(v: any): T
+      var L = (x: T): T => {
+        return x
+      }
+      return L(v)
+    enddef
+    Fn<string>(3)
+  END
+  v9.CheckSourceFailure(lines, 'E1013: Argument 1: type mismatch, expected string but got number', 4)
+enddef
+
+" Test for an error in the argument types or the return type of a generic
+" function, the type variables must be freed
+def Test_generic_func_define_error()
+  var lines =<< trim END
+    vim9script
+    def Fn<T, U>(x: T, y: nosuch): U
+    enddef
+  END
+  v9.CheckSourceFailure(lines, 'E1010: Type not recognized: nosuch', 2)
+
+  lines =<< trim END
+    vim9script
+    def Fn<T>(x: T): nosuch
+    enddef
+  END
+  v9.CheckSourceFailure(lines, 'E1010: Type not recognized: nosuch', 2)
+enddef
+
+" Test for calling a generic function with very long type arguments
+def Test_generic_func_very_long_type_args()
+  var types = repeat(['number'], 500)->join(', ')
+  var lines =<< trim END
+    vim9script
+    def LongFn<T>(x: T): T
+      return x
+    enddef
+  END
+  var head = copy(lines)
+  for cmd in ['call LongFn<TYPES>(1)',
+              'echo call("LongFn<TYPES>", [1])',
+              'var F = LongFn<TYPES>']
+    lines = head + [substitute(cmd, 'TYPES', types, '')]
+    v9.CheckSourceFailure(lines, "E1556: Too many types specified for generic function '<SNR>", 5)
+  endfor
+
+  # a long type argument
+  var tuple = 'tuple<' .. repeat(['number'], 300)->join(', ') .. '>'
+  var value = '(' .. repeat(['1'], 300)->join(', ') .. ')'
+  lines = head + [$'call LongFn<{tuple}>({value})',
+                  $'assert_equal(300, len(call("LongFn<{tuple}>", [{value}])))']
+  v9.CheckSourceSuccess(lines)
+
+  # legacy script with a function that is not generic
+  lines =<< trim END
+    function LongLegacyFn(x)
+      return a:x
+    endfunction
+    call LongLegacyFn<TYPES>(1)
+  END
+  lines[3] = substitute(lines[3], 'TYPES', types, '')
+  v9.CheckSourceFailure(lines, 'E117: Unknown function: LongLegacyFn<number, number', 4)
+  delfunc g:LongLegacyFn
+enddef
+
+" Test for an invalid type argument after valid ones in a def function, the
+" parsed type arguments must be freed
+def Test_generic_type_args_error_in_def()
+  var lines =<< trim END
+    vim9script
+    def Fn<T, U>(x: T): T
+      return x
+    enddef
+    def G()
+      var F = Fn<number, nosuch>
+    enddef
+    defcompile G
+  END
+  v9.CheckSourceFailure(lines, 'E1010: Type not recognized: nosuch', 1)
+
+  lines =<< trim END
+    vim9script
+    class A
+      def M<T, U>(x: T): T
+        return x
+      enddef
+    endclass
+    def G()
+      var a = A.new()
+      echo a.M<number, nosuch>(1)
+    enddef
+    defcompile G
+  END
+  v9.CheckSourceFailure(lines, 'E1010: Type not recognized: nosuch', 2)
+enddef
+
+" Test for type variable names where one name starts with another one
+def Test_generic_type_var_name_prefix()
+  var lines =<< trim END
+    vim9script
+    def Fn<TT, T>(a: TT, b: T): list<any>
+      return [a, b]
+    enddef
+    assert_equal([1, 'x'], Fn<number, string>(1, 'x'))
+    def Fn2<Key, K, KeyX>(a: Key, b: K, c: KeyX): list<any>
+      return [a, b, c]
+    enddef
+    assert_equal([1, 'x', true], Fn2<number, string, bool>(1, 'x', true))
+  END
+  v9.CheckSourceSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    def Fn<TT, T, TT>()
+    enddef
+  END
+  v9.CheckSourceFailure(lines, 'E1561: Duplicate type variable name: TT', 2)
+
+  # a nested function
+  lines =<< trim END
+    vim9script
+    def Outer<TT>(): string
+      def Inner<T>(x: T): string
+        return typename(x)
+      enddef
+      return Inner<number>(1)
+    enddef
+    assert_equal('number', Outer<string>())
+  END
+  v9.CheckSourceSuccess(lines)
+
+  # "T" is not the type variable "TT"
+  lines =<< trim END
+    vim9script
+    def Fn<TT>(x: T): T
+      return x
+    enddef
+    Fn<number>(1)
+  END
+  v9.CheckSourceFailure(lines, 'E1010: Type not recognized: T', 2)
+enddef
+
+" Test for the function type of a generic function with variable arguments
+def Test_generic_func_varargs_type()
+  var lines =<< trim END
+    vim9script
+    def Fn<T>(...l: list<T>): list<T>
+      return l
+    enddef
+    assert_equal('func(...list<number>): list<number>', typename(Fn<number>))
+    var F: func(...list<number>): list<number> = Fn<number>
+    assert_equal([1, 2], F(1, 2))
+  END
+  v9.CheckSourceSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    def Fn<T>(...l: list<T>): list<T>
+      return l
+    enddef
+    var F: func(...list<string>): list<number> = Fn<number>
+  END
+  v9.CheckSourceFailure(lines, 'E1012: Type mismatch; expected func(...list<string>): list<number> but got func(...list<number>): list<number>', 5)
+enddef
+
+" Test for a type variable with the name of the generic function
+def Test_generic_type_var_same_as_func_name()
+  var lines =<< trim END
+    vim9script
+    def Foo<Foo>(x: Foo): Foo
+      return x
+    enddef
+  END
+  v9.CheckSourceFailure(lines, 'E1041: Redefining script item: "Foo"', 2)
+
+  lines =<< trim END
+    vim9script
+    def g:Foo<A, Foo>(x: A): Foo
+      return x
+    enddef
+  END
+  v9.CheckSourceFailure(lines, 'E1041: Redefining script item: "Foo"', 2)
+
+  # Nested function
+  lines =<< trim END
+    vim9script
+    def Outer()
+      def Inner<Inner>(x: Inner): Inner
+        return x
+      enddef
+    enddef
+    Outer()
+  END
+  v9.CheckSourceFailure(lines, 'E1041: Redefining script item: "Inner"', 1)
+
+  # Nested global function
+  lines =<< trim END
+    vim9script
+    def Outer()
+      def g:Inner2<A, Inner2>(x: A): Inner2
+        return x
+      enddef
+    enddef
+    Outer()
+  END
+  v9.CheckSourceFailure(lines, 'E1041: Redefining script item: "Inner2"', 1)
+
+  # A name that starts with the function name is fine
+  lines =<< trim END
+    vim9script
+    def Foo<FooX>(x: FooX): FooX
+      return x
+    enddef
+    assert_equal(3, Foo<number>(3))
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Test for a type variable with the name of an autoload generic function
+def Test_generic_type_var_same_as_autoload_func_name()
+  mkdir('Xgenautoload/autoload', 'pR')
+  var save_rtp = &rtp
+  defer setbufvar('', '&rtp', save_rtp)
+  exe 'set rtp^=' .. getcwd() .. '/Xgenautoload'
+
+  # The type variable has the name of the function
+  var lines =<< trim END
+    vim9script
+    export def Bar<Bar>(x: Bar): Bar
+      return x
+    enddef
+  END
+  writefile(lines, 'Xgenautoload/autoload/XgenBad.vim')
+
+  # The type variable has the name of the autoload script, this is fine
+  lines =<< trim END
+    vim9script
+    export def Bar<XgenGood>(x: XgenGood): XgenGood
+      return x
+    enddef
+  END
+  writefile(lines, 'Xgenautoload/autoload/XgenGood.vim')
+
+  lines =<< trim END
+    vim9script
+    import autoload 'XgenGood.vim'
+    assert_equal(5, XgenGood.Bar<number>(5))
+    assert_equal(6, XgenGood#Bar<number>(6))
+  END
+  v9.CheckSourceSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    XgenBad#Bar<number>(5)
+  END
+  v9.CheckSourceFailure(lines, 'E1041: Redefining script item: "Bar"', 2)
+enddef
+
 " Test for using a generic method to initialize an object member variable
 def Test_generic_method_in_object_member_init_expr()
   var lines =<< trim END
@@ -3555,6 +4637,46 @@ def Test_generic_enum_constructor_error()
     endenum
   END
   v9.CheckSourceFailure(lines, "E1010: Type not recognized: A", 4)
+enddef
+
+" Test for a generic enum method
+def Test_generic_enum_method()
+  var lines =<< trim END
+    vim9script
+    enum Color
+      Red, Blue
+      def Pair<T>(x: T): list<any>
+        return [this.name, x]
+      enddef
+      static def Make<T>(x: T): list<T>
+        return [x]
+      enddef
+    endenum
+    assert_equal(['Red', 1], Color.Red.Pair<number>(1))
+    assert_equal(['s'], Color.Make<string>('s'))
+    def Fn(c: Color): list<any>
+      return [c.Pair<string>('a'), Color.Make<number>(2)]
+    enddef
+    assert_equal([['Blue', 'a'], [2]], Fn(Color.Blue))
+    assert_fails('Color.Red.Pair<number>("a")', 'E1013: Argument 1: type mismatch, expected number but got string')
+    assert_fails('Color.Red.Pair(1)', "E1559: Type arguments missing for generic function 'Pair'")
+  END
+  v9.CheckSourceSuccess(lines)
+
+  lines =<< trim END
+    vim9script
+    enum Color
+      Red
+      def Pair<T>(x: T): list<any>
+        return [this.name, x]
+      enddef
+    endenum
+    def Fn()
+      Color.Red.Pair<number>('a')
+    enddef
+    defcompile Fn
+  END
+  v9.CheckSourceFailure(lines, 'E1013: Argument 1: type mismatch, expected number but got string', 1)
 enddef
 
 " Test for using more than 10 type arguments

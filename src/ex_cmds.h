@@ -494,7 +494,7 @@ EXCMD(CMD_ctoggle,		"ctoggle",	ex_ctoggle,
 	EX_RANGE|EX_COUNT|EX_TRLBAR,
 	ADDR_LINES),
 EXCMD(CMD_delete,	"delete",	ex_operators,
-	EX_RANGE|EX_WHOLEFOLD|EX_REGSTR|EX_COUNT|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK|EX_MODIFY,
+	EX_RANGE|EX_WHOLEFOLD|EX_REGSTR|EX_COUNT|EX_FLAGS|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK|EX_MODIFY,
 	ADDR_LINES),
 EXCMD(CMD_delmarks,	"delmarks",	ex_delmarks,
 	EX_BANG|EX_EXTRA|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK,
@@ -548,7 +548,7 @@ EXCMD(CMD_digraphs,	"digraphs",	ex_digraphs,
 	EX_BANG|EX_EXTRA|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK,
 	ADDR_NONE),
 EXCMD(CMD_disassemble,	"disassemble",	ex_disassemble,
-	EX_BANG|EX_EXTRA|EX_NEEDARG|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK,
+	EX_EXTRA|EX_NEEDARG|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK,
 	ADDR_NONE),
 EXCMD(CMD_djump,	"djump",	ex_findpat,
 	EX_BANG|EX_RANGE|EX_DFLALL|EX_WHOLEFOLD|EX_EXTRA,
@@ -1310,7 +1310,7 @@ EXCMD(CMD_quit,		"quit",		ex_quit,
 	EX_BANG|EX_RANGE|EX_COUNT|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK,
 	ADDR_WINDOWS),
 EXCMD(CMD_quitall,	"quitall",	ex_quit_all,
-	EX_BANG|EX_TRLBAR,
+	EX_BANG|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK,
 	ADDR_NONE),
 EXCMD(CMD_qall,		"qall",		ex_quit_all,
 	EX_BANG|EX_TRLBAR|EX_CMDWIN|EX_LOCK_OK,
@@ -2017,7 +2017,7 @@ struct exarg
     void	*cookie;	// argument for getline()
 # ifdef FEAT_EVAL
     cstack_T	*cstack;	// condition stack for ":if" etc.
-    class_T	*ea_class;		// Name of class being defined. Used by :class
+    class_T	*ea_class;	// Name of class being defined. Used by :class
 				// and :enum commands.
 # endif
 };

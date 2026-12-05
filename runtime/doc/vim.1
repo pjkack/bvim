@@ -1,4 +1,4 @@
-.TH VIM 1 "2026 May 22"
+.TH VIM 1 "2026 Nov 11"
 .SH NAME
 vim \- Vi IMproved, a programmer's text editor
 .SH SYNOPSIS
@@ -174,7 +174,7 @@ behave mostly like Vi, even though a .vimrc file exists.
 .TP
 \-d
 Start in diff mode.
-There should between two to eight file name arguments.
+There should be between two to eight file name arguments.
 .B Vim
 will open all the files and show differences between them.
 Works like vimdiff(1).
@@ -365,7 +365,7 @@ Should be a terminal known to
 \-u {vimrc}
 Use the commands in the file {vimrc} for initializations.
 All the other initializations are skipped.
-Use this to edit a special kind of files.
+Use this to edit special kinds of files.
 It can also be used to skip all initializations by giving the name "NONE".
 See ":help initialization" within vim for more details.
 .TP
@@ -485,6 +485,9 @@ that the user knows that the input and/or output is not connected to a
 terminal.  This will avoid the warning and the two second delay that would
 happen.
 .TP
+\--prg-name {name}
+Set GTK program name. Only for GTK4 GUI.
+.TP
 \-\-remote
 Connect to a Vim server and make it edit the files given in the rest of the
 arguments.  If no server is found a warning is given and the files are edited
@@ -498,6 +501,18 @@ Connect to a Vim server and send {keys} to it.
 .TP
 \-\-remote\-silent
 As \-\-remote, but without the warning when no server is found.
+.TP
+\-\-remote\-tab
+As \-\-remote, but open each file in a new tabpage.
+.TP
+\-\-remote\-tab\-silent
+As \-\-remote-silent, but open each file in a new tabpage.
+.TP
+\-\-remote\-tab\-wait
+As \-\-remote\-wait, but open each file in a new tabpage.
+.TP
+\-\-remote\-tab\-wait\-silent
+As \-\-remote\-wait\-silent, but open each file in a new tabpage.
 .TP
 \-\-remote\-wait
 As \-\-remote, but Vim does not exit until the files have been edited.
@@ -516,15 +531,25 @@ it is taken as either an absolute, relative or relative path to the socket.
 .TP
 \-\-clientserver {backend}
 Use {backend} as the backend for clientserver functionality, either "socket",
-"x11", or "mswin" respectively.  Only available when compiled with both
+"x11", or "mswin".  Only available when compiled with both
 socketserver and X11 features present, or if compiled with socketserver on
-MS-Windows.
+MS-Windows. The $VIM_CLIENTSERVER environment variable may also be set which
+will be interpreted in the same way, but the --clientserver argument will always
+take priority.
 .TP
 \-\-socketid {id}
 GTK GUI only: Use the GtkPlug mechanism to run gVim in another window.
 .TP
 \-\-startuptime {file}
 During startup write timing messages to the file {fname}.
+.TP
+\-\-stdio\-channel
+Use the stdin and stdout of
+.B Vim
+for a channel instead of for a terminal.  Implies "\-es": nothing is
+displayed, no Ex commands are read and the GUI is not started.  A script
+opens the channel with ch_open() and the address "stdio", see ":help
+\-\-stdio\-channel".  Only available when compiled with the channel feature.
 .TP
 \-\-ttyfail
 When stdin or stdout is not a terminal (tty) then exit right away.

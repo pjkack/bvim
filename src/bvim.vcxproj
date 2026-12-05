@@ -209,6 +209,7 @@
     <ClCompile Include="gui_w32.c" />
     <ClCompile Include="gui_xim.c" />
     <ClCompile Include="hardcopy.c" />
+    <ClCompile Include="hardcopy_postscript.c" />
     <ClCompile Include="hashtab.c" />
     <ClCompile Include="help.c" />
     <ClCompile Include="highlight.c" />

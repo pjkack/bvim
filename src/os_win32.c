@@ -696,6 +696,7 @@ char *(*dyn_libintl_bindtextdomain)(const char *, const char *)
 char *(*dyn_libintl_bind_textdomain_codeset)(const char *, const char *)
 				       = null_libintl_bind_textdomain_codeset;
 int (*dyn_libintl_wputenv)(const wchar_t *) = null_libintl_wputenv;
+int *dyn_libintl_nl_msg_cat_cntr = NULL;
 
     int
 dyn_libintl_init(void)
@@ -770,6 +771,11 @@ dyn_libintl_init(void)
     if (dyn_libintl_wputenv == NULL || dyn_libintl_wputenv == _wputenv)
 	dyn_libintl_wputenv = null_libintl_wputenv;
 
+    // The _nl_msg_cat_cntr variable is optional.  It is used to make gettext
+    // drop the translations it cached.
+    dyn_libintl_nl_msg_cat_cntr = (int *)GetProcAddress(hLibintlDLL,
+							 "_nl_msg_cat_cntr");
+
     return 1;
 }
 
@@ -785,6 +791,7 @@ dyn_libintl_end(void)
     dyn_libintl_bindtextdomain	= null_libintl_bindtextdomain;
     dyn_libintl_bind_textdomain_codeset = null_libintl_bind_textdomain_codeset;
     dyn_libintl_wputenv		= null_libintl_wputenv;
+    dyn_libintl_nl_msg_cat_cntr	= NULL;
 }
 
     static char *
@@ -2689,6 +2696,34 @@ executable_file(char *name, char_u **path)
 }
 
 /*
+ * Check for a matching prefix; "name" includes the trailing wildcard.
+ * An inconclusive search (e.g. a directory which cannot be enumerated) must
+ * not skip the normal checks.
+ */
+    static bool
+executable_prefix_exists(char_u *name)
+{
+    WCHAR		*wn;
+    WIN32_FIND_DATAW	data;
+    HANDLE		handle;
+    DWORD		error;
+
+    wn = enc_to_utf16(name, NULL);
+    if (wn == NULL)
+	return true;
+    handle = FindFirstFileExW(wn, FindExInfoBasic, &data,
+					    FindExSearchNameMatch, NULL, 0);
+    error = GetLastError();
+    vim_free(wn);
+    if (handle != INVALID_HANDLE_VALUE)
+    {
+	FindClose(handle);
+	return true;
+    }
+    return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+}
+
+/*
  * If "use_path" is TRUE: Return TRUE if "name" is in $PATH.
  * If "use_path" is FALSE: Return TRUE if "name" exists.
  * If "use_pathext" is TRUE search "name" with extensions in $PATHEXT.
@@ -2714,6 +2749,8 @@ executable_exists(
     int		pathext_allocated = FALSE;
     char_u	*shname = NULL;
     int		noext = FALSE;
+    bool	simple_pathext = true;
+    int		ext_count = 0;
     int		retval = FALSE;
 
     if (namelen >= sizeof(buf))	// safety check
@@ -2737,6 +2774,7 @@ executable_exists(
 	if (noext == FALSE)
 	{
 	    char_u  *e;
+	    char_u  *q;
 	    size_t  plen;
 
 	    /*
@@ -2750,6 +2788,8 @@ executable_exists(
 			    || (p[0] == '.' && (p[1] == NUL || p[1] == ';')))
 		{
 		    // Skip empty or single ".".
+		    if (*p == '.')
+			simple_pathext = false;
 		    ++p;
 		    continue;
 		}
@@ -2757,6 +2797,12 @@ executable_exists(
 		if (e == NULL)
 		    e = pathext.string + pathext.length;
 		plen = (size_t)(e - p);
+		++ext_count;
+		if (*p != '.')
+		    simple_pathext = false;
+		for (q = p + 1; q < e; ++q)
+		    if (!ASCII_ISALNUM(*q))
+			simple_pathext = false;
 
 		if (_strnicoll(name + namelen - plen, (char *)p, plen) == 0)
 		{
@@ -2857,6 +2903,30 @@ executable_exists(
 		"%.*s%s%s", (int)(e - p), p,
 		!after_pathsep(p, e) ? PATHSEPSTR : "",
 		name);
+	}
+
+	// Most directories in $PATH do not contain this command.  One prefix
+	// search can avoid a separate file query for every extension.  With
+	// few extensions, or an explicit executable suffix, it is cheaper to
+	// use the normal checks.  Leave unusual paths and suffixes to those
+	// checks as well, to preserve their path normalization and semantics.
+	if (!noext && simple_pathext && ext_count >= 3 && buflen > 0
+		&& buflen + 2 <= sizeof(buf)
+		&& buf[buflen - 1] != '.' && buf[buflen - 1] != ' '
+		&& vim_strpbrk(buf, (char_u *)"*?") == NULL
+		&& vim_strchr(gettail(buf), ':') == NULL)
+	{
+	    bool exists;
+
+	    buf[buflen] = '*';
+	    buf[buflen + 1] = NUL;
+	    exists = executable_prefix_exists(buf);
+	    buf[buflen] = NUL;
+	    if (!exists)
+	    {
+		p = e;
+		continue;
+	    }
 	}
 
 	/*
@@ -3489,8 +3559,14 @@ mch_init_c(void)
     g_color_index_fg = g_attrDefault & 0xf;
     g_color_index_bg = (g_attrDefault >> 4) & 0xf;
 
-    // set termcap codes to current text attributes
-    update_tcap(g_attrCurrent);
+# if !defined(FEAT_GUI_MSWIN) || defined(VIMDLL)
+    // New VT100 terminal emulation escape codes no longer require adjustment
+    if (!vtp_working)
+# endif
+    {
+	// set termcap codes to current text attributes
+	update_tcap(g_attrCurrent);
+    }
 
     GetConsoleCursorInfo(g_hConOut, &g_cci);
     GetConsoleMode(g_hConIn,  &g_cmodein);
@@ -3904,6 +3980,31 @@ mch_isdir(char_u *name)
 	return FALSE;		    // file does not exist at all
 
     return (f & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+/*
+ * Return TRUE if "name" is a directory or does not exist.
+ * Return FALSE otherwise, also when the attributes cannot be obtained for
+ * another reason.
+ */
+    int
+mch_isdir_or_missing(char_u *name)
+{
+    WCHAR	*p;
+    DWORD	attr;
+    DWORD	error = 0;
+
+    p = enc_to_utf16(name, NULL);
+    if (p == NULL)
+	return FALSE;
+    attr = GetFileAttributesW(p);
+    if (attr == INVALID_FILE_ATTRIBUTES)
+	error = GetLastError();
+    vim_free(p);
+
+    if (attr == INVALID_FILE_ATTRIBUTES)
+	return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 /*
@@ -4681,7 +4782,84 @@ mch_set_winsize_now(void)
     }
     suppress_winsize = 0;
 }
+
+# if defined(FEAT_IMAGE) || defined(FEAT_EVAL)
+/*
+ * Try to get the current terminal cell size in pixels.
+ */
+    void
+mch_calc_cell_size(struct cellsize *cs_out)
+{
+    CONSOLE_FONT_INFOEX cfi;
+    DWORD cmodeold;
+    DWORD cmodein;
+
+    cs_out->cs_xpixel = -1;
+    cs_out->cs_ypixel = -1;
+
+    if (g_hConOut == INVALID_HANDLE_VALUE)
+	return;
+
+    cfi.cbSize = sizeof(cfi);
+    if (GetCurrentConsoleFontEx(g_hConOut, FALSE, &cfi)
+	    && cfi.dwFontSize.X > 0 && cfi.dwFontSize.Y > 0)
+    {
+	cs_out->cs_xpixel = cfi.dwFontSize.X;
+	cs_out->cs_ypixel = cfi.dwFontSize.Y;
+	return;
+    }
+
+    GetConsoleMode(g_hConIn, &cmodein);
+    cmodeold = cmodein;
+    cmodein &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
+	    | ENABLE_PROCESSED_INPUT);
+    cmodein |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+
+    if (SetConsoleMode(g_hConIn, cmodein))
+    {
+	// We will receive the window dimensions later
+	vtp_printf("\033[14t");
+	SetConsoleMode(g_hConIn, cmodeold);
+    }
+}
+# endif
+
 #endif
+
+/*
+ * Set $NoDefaultCurrentDirectoryInExePath, so that starting a process does
+ * not find an executable in the current directory.  This is respected by
+ * CreateProcess() and by cmd.exe.
+ * Returns the old value, to be passed to mch_restore_cwd_exe_search() with
+ * "*must_free".
+ */
+    char_u *
+mch_disable_cwd_exe_search(int *must_free)
+{
+    char_u	*oldval;
+
+    oldval = vim_getenv((char_u *)"NoDefaultCurrentDirectoryInExePath",
+								    must_free);
+    vim_setenv((char_u *)"NoDefaultCurrentDirectoryInExePath", (char_u *)"1");
+    return oldval;
+}
+
+/*
+ * Restore $NoDefaultCurrentDirectoryInExePath to "oldval", or unset it if
+ * "oldval" is NULL.  Frees "oldval" when "must_free" is TRUE.
+ */
+    void
+mch_restore_cwd_exe_search(char_u *oldval, int must_free)
+{
+    if (oldval != NULL)
+    {
+	vim_setenv((char_u *)"NoDefaultCurrentDirectoryInExePath", oldval);
+	if (must_free)
+	    vim_free(oldval);
+	return;
+    }
+    vim_unsetenv((char_u *)"NoDefaultCurrentDirectoryInExePath");
+}
 
     static BOOL
 vim_create_process(
@@ -4695,6 +4873,8 @@ vim_create_process(
 {
     BOOL	ret = FALSE;
     WCHAR	*wcmd, *wcwd = NULL;
+    char_u	*oldval = NULL;
+    int		must_free = FALSE;
 
     wcmd = enc_to_utf16((char_u *)cmd, NULL);
     if (wcmd == NULL)
@@ -4706,6 +4886,10 @@ vim_create_process(
 	    goto theend;
     }
 
+    // Do not execute anything from the current directory.  Needed here for
+    // jobs and system() with a List, which do not go through
+    // mch_call_shell().
+    oldval = mch_disable_cwd_exe_search(&must_free);
     ret = CreateProcessW(
 	    NULL,		// Executable name
 	    wcmd,		// Command to execute
@@ -4717,6 +4901,7 @@ vim_create_process(
 	    wcwd,		// Current directory
 	    (LPSTARTUPINFOW)si,	// Startup information
 	    pi);		// Process information
+    mch_restore_cwd_exe_search(oldval, must_free);
 theend:
     vim_free(wcmd);
     vim_free(wcwd);
@@ -5419,22 +5604,6 @@ mch_call_shell_terminal(
     return retval;
 }
 #endif
-/* Restore a previous environment variable value, or unset it if NULL.
- * 'must_free' indicates whether 'old_value' was allocated.
- */
-    static void
-restore_env_var(char_u *name, char_u *old_value, int must_free)
-{
-    if (old_value != NULL)
-    {
-	vim_setenv(name, old_value);
-	if (must_free)
-	    vim_free(old_value);
-	return;
-    }
-    vim_unsetenv(name);
-}
-
 /*
  * Either execute a command by calling the shell or start a new shell
  */
@@ -5474,9 +5643,7 @@ mch_call_shell(
     }
     // do not execute anything from the current directory by setting the
     // environment variable $NoDefaultCurrentDirectoryInExePath
-    oldval = vim_getenv((char_u *)"NoDefaultCurrentDirectoryInExePath",
-	    &must_free);
-    vim_setenv((char_u *)"NoDefaultCurrentDirectoryInExePath", (char_u *)"1");
+    oldval = mch_disable_cwd_exe_search(&must_free);
 
     out_flush();
 
@@ -5510,8 +5677,7 @@ mch_call_shell(
 	    // Use a terminal window to run the command in.
 	    x = mch_call_shell_terminal(cmd, options);
 	    resettitle();
-	    restore_env_var((char_u *)"NoDefaultCurrentDirectoryInExePath",
-		    oldval, must_free);
+	    mch_restore_cwd_exe_search(oldval, must_free);
 	    return x;
 	}
     }
@@ -5737,8 +5903,7 @@ mch_call_shell(
     }
 
     // Restore original value of NoDefaultCurrentDirectoryInExePath
-    restore_env_var((char_u *)"NoDefaultCurrentDirectoryInExePath",
-	    oldval, must_free);
+    mch_restore_cwd_exe_search(oldval, must_free);
 
     if (tmode == TMODE_RAW)
     {
@@ -7338,6 +7503,52 @@ sgrn2cn(
     return p && p[0] == 0x0a && p[1] == '\033' ? ++p : NULL;
 }
 
+static bool in_dcs = false;	// inside a DCS (sixel) sequence
+static bool dcs_esc = false;	// last DCS byte written was ESC
+
+/*
+ * Write "len" bytes at "s" with WriteConsoleW, so that the console's own VT
+ * parser processes them.  Needed for DCS sequences when USE_VTP is off.
+ */
+    static void
+write_vt(char_u *s, int len)
+{
+    int		wlen;
+    WCHAR	*ws;
+    DWORD	written;
+
+    wlen = MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)s, len, NULL, 0);
+    if (wlen <= 0)
+	return;
+    ws = ALLOC_MULT(WCHAR, wlen);
+    if (ws == NULL)
+	return;
+    MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)s, len, ws, wlen);
+    WriteConsoleW(g_hConOut, ws, wlen, &written, NULL);
+    vim_free(ws);
+}
+
+/*
+ * Return the pointer just after the ST (ESC '\') that ends a DCS sequence.
+ * Returns "end" when the ST is not in this chunk; "in_dcs" then stays set so
+ * that the next mch_write() call continues the scan.
+ */
+    static char_u *
+skip_dcs(char_u *s, char_u *end)
+{
+    for (char_u *p = s; p < end; ++p)
+    {
+	if (dcs_esc && *p == '\\')
+	{
+	    dcs_esc = false;
+	    in_dcs = false;
+	    return p + 1;
+	}
+	dcs_esc = *p == ESC;
+    }
+    return end;
+}
+
 /*
  * mch_write(): write the output buffer to the screen, translating ESC
  * sequences into calls to console output routines.
@@ -7372,6 +7583,18 @@ mch_write(
 	{
 	    redraw_all_later(UPD_CLEAR);
 	    return;
+	}
+
+	if (in_dcs)
+	{
+	    // Continuation of a DCS sequence split over several writes.
+	    int	l = (int)(skip_dcs(s, end) - s);
+
+	    if (vtp_working)
+		write_vt(s, l);
+	    len -= l - 1;
+	    s += l;
+	    continue;
 	}
 
 	while (s + ++prefix < end)
@@ -7661,7 +7884,8 @@ notsgr:
 	    // CSI sequences should not be written as plain text to the
 	    // console.  Parse the sequence and skip over it.  When
 	    // USE_VTP is active, pass through known safe ones (e.g.
-	    // DECSCUSR for cursor shape) via vtp_printf().
+	    // DECSCUSR for cursor shape, SGR for undercurl from t_Cs) via
+	    // vtp_printf().
 	    int l = 2;
 
 	    // skip parameter and intermediate bytes (0x20-0x3F)
@@ -7670,11 +7894,28 @@ notsgr:
 	    // skip the final byte (0x40-0x7E)
 	    if (s + l < end && s[l] >= 0x40 && s[l] <= 0x7E)
 	    {
-		// DECSCUSR (cursor style): pass through to terminal
-		if (USE_VTP && s[l] == 'q')
+		// DECSCUSR (cursor style) and SGR (attributes, e.g. "t_Cs",
+		// "t_Ce" and "t_8u"): pass through to terminal.  Neither
+		// generates a response from the console.  vtp_printf() uses a
+		// 100 byte buffer, skip anything longer.
+		if (USE_VTP && (s[l] == 'q' || s[l] == 'm') && l + 1 < 100)
 		    vtp_printf("%.*s", l + 1, s);
 		l++;
 	    }
+	    len -= l - 1;
+	    s += l;
+	}
+	else if (s[0] == ESC && len >= 2-1 && s[1] == 'P')
+	{
+	    // DCS (e.g. sixel image): write_chars() would print it as raw text
+	    // when USE_VTP is off, so let the console's VT parser handle it.
+	    int	l;
+
+	    in_dcs = true;
+	    dcs_esc = false;
+	    l = (int)(skip_dcs(s + 2, end) - s);
+	    if (vtp_working)
+		write_vt(s, l);
 	    len -= l - 1;
 	    s += l;
 	}
@@ -8462,7 +8703,9 @@ static int	*used_file_indexes = NULL; // indexes in global_argv[] for
 static int	used_file_count = 0;	// nr of entries in used_file_indexes
 static int	used_file_literal = FALSE;  // take file names literally
 static int	used_file_full_path = FALSE;  // file name was full path
+#ifdef FEAT_DIFF
 static int	used_file_diff_mode = FALSE;  // file name was with diff mode
+#endif
 static int	used_alist_count = 0;
 
 
@@ -8552,7 +8795,9 @@ used_file_arg(char *name, int literal, int full_path, int diff_mode)
 	}
     used_file_literal = literal;
     used_file_full_path = full_path;
+#ifdef FEAT_DIFF
     used_file_diff_mode = diff_mode;
+#endif
 }
 
 /*

@@ -337,6 +337,8 @@ f_append(typval_T *argvars, typval_T *rettv)
     lnum = tv_get_lnum(&argvars[0]);
     if (did_emsg == did_emsg_before)
 	set_buffer_lines(curbuf, lnum, TRUE, &argvars[1], rettv);
+    else
+	rettv->vval.v_number = 1; // FAIL
 }
 
 /*
@@ -363,6 +365,8 @@ buf_set_append_line(typval_T *argvars, typval_T *rettv, int append)
 	lnum = tv_get_lnum_buf(&argvars[1], buf);
 	if (did_emsg == did_emsg_before)
 	    set_buffer_lines(buf, lnum, append, &argvars[2], rettv);
+	else
+	    rettv->vval.v_number = 1; // FAIL
     }
 }
 
@@ -785,19 +789,18 @@ get_buffer_lines(
     int		retlist,
     typval_T	*rettv)
 {
-    if (retlist)
-    {
-	if (rettv_list_alloc(rettv) == FAIL)
-	    return;
-    }
-    else
+    if (!retlist)
     {
 	rettv->v_type = VAR_STRING;
 	rettv->vval.v_string = NULL;
     }
 
     if (buf == NULL || buf->b_ml.ml_mfp == NULL || start < 0)
+    {
+	if (retlist)
+	    (void)rettv_list_alloc(rettv);
 	return;
+    }
 
     if (!retlist)
     {
@@ -810,22 +813,34 @@ get_buffer_lines(
     }
     else
     {
-	if (end < start)
-	    return;
+	list_T		*l;
+	listitem_T	*li;
 
-	if (start < 1)
-	    start = 1;
-	if (end > buf->b_ml.ml_line_count)
-	    end = buf->b_ml.ml_line_count;
-	while (start <= end)
+	start = MAX(start, 1);
+	end = MIN(end, buf->b_ml.ml_line_count);
+	if (end < start)
+	    goto nolist;
+
+	// The number of lines is known, so allocate the list and its items
+	// in one allocation.
+	l = list_alloc_with_items((int)(end - start + 1));
+	if (l == NULL)
+	    goto nolist;
+	rettv_list_set(rettv, l);
+
+	// The items are already linked and zeroed, so only the string needs
+	// to be filled in.
+	for (li = l->lv_first; start <= end; ++start, li = li->li_next)
 	{
-	    if (list_append_string(rettv->vval.v_list,
-		ml_get_buf(buf, start, FALSE),
-		(int)ml_get_buf_len(buf, start)) == FAIL)
-		break;
-	    ++start;
+	    li->li_tv.v_type = VAR_STRING;
+	    li->li_tv.vval.v_string = vim_strnsave(ml_get_buf(buf, start, FALSE),
+						   ml_get_buf_len(buf, start));
 	}
     }
+    return;
+
+nolist:
+    (void)rettv_list_alloc(rettv);
 }
 
 /*
@@ -933,6 +948,8 @@ f_setline(typval_T *argvars, typval_T *rettv)
     lnum = tv_get_lnum(&argvars[0]);
     if (did_emsg == did_emsg_before)
 	set_buffer_lines(curbuf, lnum, FALSE, &argvars[1], rettv);
+    else
+	rettv->vval.v_number = 1; // FAIL
 }
 #endif  // FEAT_EVAL
 

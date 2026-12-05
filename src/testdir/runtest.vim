@@ -63,6 +63,9 @@ if has('gui_running')
 
   func s:SetDefaultOptionsForGUIBuilds()
     set columns=80 lines=25
+    " The GUI may postpone resizing the shell until after a redraw; a test
+    " that measures windows must not see the resize land halfway.
+    redraw
   endfunc
 else
   func s:SetDefaultOptionsForGUIBuilds()
@@ -543,7 +546,7 @@ func FinishTesting()
   split messages
   call append(line('$'), '')
   call append(line('$'), 'From ' . g:testname . ':')
-  call append(line('$'), s:messages->map({_, val -> substitute(val, '\%x1b[[|]\(\d\?\|\d\+\)[hm]', '', 'g')}))
+  call append(line('$'), s:messages->map({_, val -> substitute(val, '\c\%x1b[[|]\d*[hm]', '', 'g')}))
   write
 
   qall!

@@ -2,15 +2,6 @@
 
 source util/screendump.vim
 
-func Test_ex_delete()
-  new
-  call setline(1, ['a', 'b', 'c'])
-  2
-  " :dl is :delete with the "l" flag, not :dlist
-  .dl
-  call assert_equal(['a', 'c'], getline(1, 2))
-endfunc
-
 func Test_range_error()
   call assert_fails(':.echo 1', 'E481:')
   call assert_fails(':$echo 1', 'E481:')
@@ -60,6 +51,11 @@ func Test_copy()
   " Specifying a count before using : to run an ex-command
   exe "normal! gg4:yank\<CR>"
   call assert_equal("L1\nL2\nL1\nL2\n", @")
+
+  call assert_fails("copy 1 trailing", 'E488:')
+  call assert_fails("copy 1trailing", 'E488:')
+  call assert_fails("copy 1 lp# trailing", 'E488:')
+  call assert_fails("copy 1 lp#trailing", 'E488:')
 
   bw!
 endfunc
@@ -112,27 +108,72 @@ endfunc
 func Test_append_cmd()
   new
   call setline(1, ['  L1'])
-  call feedkeys(":append\<CR>  L2\<CR>  L3\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L1', '  L2', '  L3'], getline(1, '$'))
+  call feedkeys(":append\<CR>  AL1\<CR>  AL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  AL1', '  AL2'], getline(1, '$'))
   %delete _
   " append after a specific line
   call setline(1, ['  L1', '  L2', '  L3'])
-  call feedkeys(":2append\<CR>  L4\<CR>  L5\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L1', '  L2', '  L4', '  L5', '  L3'], getline(1, '$'))
+  call feedkeys(":2append\<CR>  AL1\<CR>  AL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  L2', '  AL1', '  AL2', '  L3'], getline(1, '$'))
+  %delete _
+  " append after a range
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":1,2append\<CR>  AL1\<CR>  AL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  L2', '  AL1', '  AL2', '  L3'], getline(1, '$'))
   %delete _
   " append with toggling 'autoindent'
   call setline(1, ['  L1'])
-  call feedkeys(":append!\<CR>  L2\<CR>  L3\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L1', '    L2', '      L3'], getline(1, '$'))
+  call feedkeys(":append!\<CR>  AL1\<CR>  AL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '    AL1', '      AL2'], getline(1, '$'))
   call assert_false(&autoindent)
   %delete _
   " append with 'autoindent' set and toggling 'autoindent'
   set autoindent
   call setline(1, ['  L1'])
-  call feedkeys(":append!\<CR>  L2\<CR>  L3\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L1', '  L2', '  L3'], getline(1, '$'))
+  call feedkeys(":append!\<CR>  AL1\<CR>  AL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  AL1', '  AL2'], getline(1, '$'))
   call assert_true(&autoindent)
   set autoindent&
+  bw!
+endfunc
+
+func Test_append_cmd_trailing_bar()
+  new
+
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":append |\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":append |A0\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', 'A0', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":append |\<CR>A1\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '', 'A1', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":append |A0\<CR>A1\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', 'A0', 'A1', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+
+  " :global
+  call setline(1, ['L1', 'L2', 'L3'])
+  call feedkeys(":global/./append |\<CR>", 'xt')
+  call assert_equal(['L1', '', 'L2', '', 'L3', ''], getline(1, '$'))
+  %delete _
+  call setline(1, ['L1', 'L2', 'L3'])
+  call feedkeys(":global/./append |A0\<CR>", 'xt')
+  call assert_equal(['L1', 'A0', 'L2', 'A0', 'L3', 'A0'], getline(1, '$'))
+  %delete _
+
+  bw!
+endfunc
+
+func Test_append_cmd_comment()
+  new
+  call feedkeys(":append \" comment\<CR>L1\<CR>L2\<CR>.\<CR>", 'xt')
+  call assert_equal(['L1', 'L2'], getline(1, '$'))
   bw!
 endfunc
 
@@ -156,31 +197,145 @@ func Test_append_cmd_empty_buf()
   call StopVimInTerminal(buf)
 endfunc
 
+" Test for :append, :insert and :change in a block that is not executed: the
+" lines up to the "." are skipped, not executed as commands.
+func Test_append_cmd_skipped()
+  let lines =<< trim END
+    if 0
+      append
+    endif
+    .
+    endif
+    let g:skipped = 'append'
+    if 0
+      insert
+    else
+    .
+    endif
+    let g:skipped ..= ' insert'
+    if 0
+      1change
+    endif
+    .
+    endif
+    let g:skipped ..= ' change'
+    while 0
+      append
+    endwhile
+    .
+    endwhile
+    let g:skipped ..= ' while'
+  END
+  call writefile(lines, 'Xappend_skipped', 'D')
+  new
+  call setline(1, 'text')
+  source Xappend_skipped
+  call assert_equal('append insert change while', g:skipped)
+  call assert_equal(['text'], getline(1, '$'))
+
+  " In Vim9 script :append isn't allowed and doesn't consume following lines.
+  let lines =<< trim END
+    vim9script
+    if false
+      append
+    endif
+    g:skipped = 'vim9'
+  END
+  call writefile(lines, 'Xappend_skipped_vim9', 'D')
+  source Xappend_skipped_vim9
+  call assert_equal('vim9', g:skipped)
+  call assert_equal(['text'], getline(1, '$'))
+
+  " Compiling a :def function with a skipped :append should still give E1100.
+  let lines =<< trim END
+    vim9script
+    def Foo()
+      if false
+        append
+      endif
+    enddef
+    g:skipped = ''
+    defcompile
+    g:skipped = 'defcompile' # not reached
+  END
+  call writefile(lines, 'Xappend_skipped_def', 'D')
+  call assert_fails('source Xappend_skipped_def', 'E1100:')
+  call assert_equal('', g:skipped)
+
+  unlet g:skipped
+  bwipe!
+endfunc
+
 " Test for the :insert command
 func Test_insert_cmd()
   new
   call setline(1, ['  L1'])
-  call feedkeys(":insert\<CR>  L2\<CR>  L3\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L2', '  L3', '  L1'], getline(1, '$'))
+  call feedkeys(":insert\<CR>  IL1\<CR>  IL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  IL1', '  IL2', '  L1'], getline(1, '$'))
   %delete _
   " insert before a specific line
   call setline(1, ['  L1', '  L2', '  L3'])
-  call feedkeys(":2insert\<CR>  L4\<CR>  L5\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L1', '  L4', '  L5', '  L2', '  L3'], getline(1, '$'))
+  call feedkeys(":2insert\<CR>  IL1\<CR>  IL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  IL1', '  IL2', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+  " insert at end of a range
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":1,2insert\<CR>  IL1\<CR>  IL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  IL1', '  IL2', '  L2', '  L3'], getline(1, '$'))
   %delete _
   " insert with toggling 'autoindent'
   call setline(1, ['  L1'])
-  call feedkeys(":insert!\<CR>  L2\<CR>  L3\<CR>.\<CR>", 'xt')
-  call assert_equal(['    L2', '      L3', '  L1'], getline(1, '$'))
+  call feedkeys(":insert!\<CR>  IL1\<CR>  IL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['    IL1', '      IL2', '  L1'], getline(1, '$'))
   call assert_false(&autoindent)
   %delete _
   " insert with 'autoindent' set and toggling 'autoindent'
   set autoindent
   call setline(1, ['  L1'])
-  call feedkeys(":insert!\<CR>  L2\<CR>  L3\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L2', '  L3', '  L1'], getline(1, '$'))
+  call feedkeys(":insert!\<CR>  IL1\<CR>  IL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  IL1', '  IL2', '  L1'], getline(1, '$'))
   call assert_true(&autoindent)
   set autoindent&
+  bw!
+endfunc
+
+func Test_insert_cmd_trailing_bar()
+  new
+
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":insert |\<CR>.\<CR>", 'xt')
+  call assert_equal(['', '  L1', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":insert |I0\<CR>.\<CR>", 'xt')
+  call assert_equal(['I0', '  L1', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":insert |\<CR>I1\<CR>.\<CR>", 'xt')
+  call assert_equal(['', 'I1', '  L1', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+  call setline(1, ['  L1', '  L2', '  L3'])
+  call feedkeys(":insert |I0\<CR>I1\<CR>.\<CR>", 'xt')
+  call assert_equal(['I0', 'I1', '  L1', '  L2', '  L3'], getline(1, '$'))
+  %delete _
+
+  " :global
+  call setline(1, ['L1', 'L2', 'L3'])
+  call feedkeys(":global/./insert |\<CR>", 'xt')
+  call assert_equal(['', 'L1', '', 'L2', '', 'L3'], getline(1, '$'))
+  %delete _
+  call setline(1, ['L1', 'L2', 'L3'])
+  call feedkeys(":global/./insert |I0\<CR>", 'xt')
+  call assert_equal(['I0', 'L1', 'I0', 'L2', 'I0', 'L3'], getline(1, '$'))
+  %delete _
+
+  bw!
+endfunc
+
+func Test_insert_cmd_comment()
+  new
+  call feedkeys(":insert \" comment\<CR>L1\<CR>L2\<CR>.\<CR>", 'xt')
+  call assert_equal(['L1', 'L2'], getline(1, '$'))
   bw!
 endfunc
 
@@ -208,27 +363,83 @@ endfunc
 func Test_change_cmd()
   new
   call setline(1, ['  L1', 'L2', 'L3'])
-  call feedkeys(":change\<CR>  L4\<CR>  L5\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L4', '  L5', 'L2', 'L3'], getline(1, '$'))
+  call feedkeys(":change\<CR>  CL1\<CR>  CL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  CL1', '  CL2', 'L2', 'L3'], getline(1, '$'))
+  %delete _
+  " change multiple lines
+  call setline(1, ['  L1', 'L2', 'L3'])
+  call feedkeys(":change 2\<CR>  CL1\<CR>  CL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  CL1', '  CL2', 'L3'], getline(1, '$'))
   %delete _
   " change a specific line
   call setline(1, ['  L1', '  L2', '  L3'])
-  call feedkeys(":2change\<CR>  L4\<CR>  L5\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L1', '  L4', '  L5', '  L3'], getline(1, '$'))
+  call feedkeys(":2change\<CR>  CL1\<CR>  CL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  CL1', '  CL2', '  L3'], getline(1, '$'))
+  %delete _
+  " change multiple lines at a specific line
+  call setline(1, ['  L1', '  L2', '  L3', '  L4'])
+  call feedkeys(":2change 2\<CR>  CL1\<CR>  CL2\<CR>  CL3\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  CL1', '  CL2', '  CL3', '  L4'], getline(1, '$'))
+  %delete _
+  " change a range of lines
+  call setline(1, ['  L1', 'L2', 'L3'])
+  call feedkeys(":1,2change\<CR>  CL1\<CR>  CL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  CL1', '  CL2', 'L3'], getline(1, '$'))
+  %delete _
+  " change multiple lines at end of a range
+  call setline(1, ['  L1', 'L2', 'L3', 'L4'])
+  call feedkeys(":1,2change 2\<CR>  CL1\<CR>  CL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  L1', '  CL1', '  CL2', 'L4'], getline(1, '$'))
   %delete _
   " change with toggling 'autoindent'
   call setline(1, ['  L1', 'L2', 'L3'])
-  call feedkeys(":change!\<CR>  L4\<CR>  L5\<CR>.\<CR>", 'xt')
-  call assert_equal(['    L4', '      L5', 'L2', 'L3'], getline(1, '$'))
+  call feedkeys(":change!\<CR>  CL1\<CR>  CL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['    CL1', '      CL2', 'L2', 'L3'], getline(1, '$'))
   call assert_false(&autoindent)
   %delete _
   " change with 'autoindent' set and toggling 'autoindent'
   set autoindent
   call setline(1, ['  L1', 'L2', 'L3'])
-  call feedkeys(":change!\<CR>  L4\<CR>  L5\<CR>.\<CR>", 'xt')
-  call assert_equal(['  L4', '  L5', 'L2', 'L3'], getline(1, '$'))
+  call feedkeys(":change!\<CR>  CL1\<CR>  CL2\<CR>.\<CR>", 'xt')
+  call assert_equal(['  CL1', '  CL2', 'L2', 'L3'], getline(1, '$'))
   call assert_true(&autoindent)
   set autoindent&
+  bw!
+endfunc
+
+func Test_change_cmd_trailing_bar()
+  new
+
+  call feedkeys(":change |\<CR>.\<CR>", 'xt')
+  call assert_equal([''], getline(1, '$'))
+  %delete _
+  call feedkeys(":change |L0\<CR>.\<CR>", 'xt')
+  call assert_equal(['L0'], getline(1, '$'))
+  %delete _
+  call feedkeys(":change |\<CR>L1\<CR>.\<CR>", 'xt')
+  call assert_equal(['', 'L1'], getline(1, '$'))
+  %delete _
+  call feedkeys(":change |L0\<CR>L1\<CR>.\<CR>", 'xt')
+  call assert_equal(['L0', 'L1'], getline(1, '$'))
+  %delete _
+
+  " :global
+  call setline(1, ['L1', 'L2', 'L3'])
+  call feedkeys(":global/./change |\<CR>", 'xt')
+  call assert_equal(['', '', ''], getline(1, '$'))
+  %delete _
+  call setline(1, ['L1', 'L2', 'L3'])
+  call feedkeys(":global/./change |C_\<CR>", 'xt')
+  call assert_equal(['C_', 'C_', 'C_'], getline(1, '$'))
+  %delete _
+
+  bw!
+endfunc
+
+func Test_change_cmd_comment()
+  new
+  call feedkeys(":change \" comment\<CR>L1\<CR>L2\<CR>.\<CR>", 'xt')
+  call assert_equal(['L1', 'L2'], getline(1, '$'))
   bw!
 endfunc
 
@@ -584,34 +795,6 @@ func Test_verbose_cmd()
   set verbose=0
   call assert_match('  verbose=4\n\s*Last set from .*\n  verbose=0',
         \ execute("4verbose set verbose | set verbose"))
-endfunc
-
-" Test for the :delete command and the related abbreviated commands
-func Test_excmd_delete()
-  new
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['^Ibar$'], split(execute('dl'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['^Ibar$'], split(execute('dell'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['^Ibar$'], split(execute('delel'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['^Ibar$'], split(execute('deletl'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['^Ibar$'], split(execute('deletel'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['        bar'], split(execute('dp'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['        bar'], split(execute('dep'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['        bar'], split(execute('delp'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['        bar'], split(execute('delep'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['        bar'], split(execute('deletp'), "\n"))
-  call setline(1, ['foo', "\tbar"])
-  call assert_equal(['        bar'], split(execute('deletep'), "\n"))
-  bw!
 endfunc
 
 " Test for commands that are blocked in a sandbox

@@ -55,6 +55,7 @@ typedef struct {
     int		blend;
     int		flags;
     int		zindex;
+    char_u	*title;
     char_u	*scrollbar_highlight;
     char_u	*thumb_highlight;
     char_u	*border_highlight[4];
@@ -116,6 +117,7 @@ static void redraw_under_popup_area(int winrow, int wincol, int height,
 	int width, int leftoff);
 static void redraw_overlapped_opacity_popups(int winrow, int wincol,
 	int height, int width, int leftoff, int zindex);
+static void redraw_win_under_opacity_popup(win_T *wp);
 
 /*
  * Get option value for "key", which is "line" or "col".
@@ -221,12 +223,25 @@ set_moved_columns(win_T *wp, int flags)
 {
     char_u	*ptr;
     int		len = find_ident_under_cursor(&ptr, flags | FIND_NOERROR);
+    int		mincol;
 
     if (len <= 0)
 	return;
 
-    wp->w_popup_mincol = (int)(ptr - ml_get_curline());
-    wp->w_popup_maxcol = wp->w_popup_mincol + len - 1;
+    // When the cursor is on white space find_ident_under_cursor() skips
+    // forward to the next word, whose range does not cover the cursor column.
+    // Keep the cursor column then, otherwise popup_check_cursor_pos() would
+    // close the popup right away.
+    mincol = (int)(ptr - ml_get_curline());
+    if (curwin->w_cursor.col < mincol)
+    {
+	wp->w_popup_mincol = curwin->w_cursor.col;
+	wp->w_popup_maxcol = curwin->w_cursor.col;
+	return;
+    }
+
+    wp->w_popup_mincol = mincol;
+    wp->w_popup_maxcol = mincol + len - 1;
 }
 
 /*
@@ -791,6 +806,10 @@ apply_general_options(win_T *wp, dict_T *dict)
     int		nr;
     char_u	*str;
 
+#ifdef FEAT_IMAGE_POPUP
+    image_placement_use_T iplace_use;
+#endif
+
     // TODO: flip
 
     di = dict_find(dict, (char_u *)"firstline", -1);
@@ -808,8 +827,13 @@ apply_general_options(win_T *wp, dict_T *dict)
     str = dict_get_string(dict, "title", FALSE);
     if (str != NULL)
     {
-	vim_free(wp->w_popup_title);
-	wp->w_popup_title = vim_strsave(str);
+	char_u	*title = vim_strsave(str);
+
+	if (title != NULL)
+	{
+	    vim_free(wp->w_popup_title);
+	    wp->w_popup_title = title;
+	}
     }
 
     nr = dict_get_bool(dict, "wrap", -1);
@@ -889,6 +913,96 @@ apply_general_options(win_T *wp, dict_T *dict)
 	    wp->w_popup_blend = 0;
 	}
     }
+
+#ifdef FEAT_IMAGE_POPUP
+    if (wp->w_popup_flags & POPF_GLOBAL)
+	iplace_use = IMAGE_PLACEMENT_USE_POPUP_GLOBAL;
+    else
+	iplace_use = IMAGE_PLACEMENT_USE_POPUP_LOCAL;
+
+    di = dict_find(dict, (char_u *)"image", -1);
+
+    // Note: we do not enable the image placement here. This is because
+    // draw_image_placements() may be drawn before the popup window text is
+    // drawn (e.g. inside a hit-enter prompt). Instead only enable once we draw
+    // the popup window.
+    if (di != NULL && di->di_tv.v_type == VAR_DICT
+	    && di->di_tv.vval.v_dict != NULL)
+    {
+	image_T		    *img;
+	image_T		    *cur_img = NULL;
+	image_placement_T   *place;
+	int		    cw, ch;
+
+	if (dict_len(di->di_tv.vval.v_dict) == 0)
+	{
+	    if (wp->w_popup_imagep != NULL)
+	    {
+		image_placement_free(wp->w_popup_imagep);
+		wp->w_popup_imagep = NULL;
+	    }
+	    goto image_done;
+	}
+
+	// Check if image size and format is the same, if so, then just update
+	// the existing data.
+	if (wp->w_popup_imagep != NULL && wp->w_popup_imagep->img != NULL)
+	    cur_img = wp->w_popup_imagep->img;
+
+	img = add_image(di->di_tv.vval.v_dict, cur_img, true);
+	if (img == NULL)
+	    return FAIL;
+
+	if (img == cur_img)
+	    goto image_done;
+
+	// Create image view for this popup. Use window id as generation number,
+	// so that newer image placements are always placed below older image
+	// placements with same zindex.
+	place = image_placement_new(img, wp->w_id, iplace_use, false);
+
+	if (place == NULL)
+	{
+	    image_unref(img);
+	    return FAIL;
+	}
+
+	if (wp->w_popup_imagep != NULL)
+	    // Do not clear the image immediately. Instead defer clearing it
+	    // until the next redraw. This is so that if the image is updated
+	    // from a timer callback while inside a hit enter prompt (where
+	    // update_screen() is not called), the image is not cleared.
+	    image_placement_mark_free(wp->w_popup_imagep);
+	wp->w_popup_imagep = place;
+
+	image_get_cell_dimensions(img, &cw, &ch);
+
+	// Set the dimensions of the popup that were not specified by the user.
+	if (dict_find(dict, (char_u *)"minwidth", -1) == NULL)
+	    wp->w_minwidth = cw;
+	if (dict_find(dict, (char_u *)"maxwidth", -1) == NULL)
+	    wp->w_maxwidth = cw;
+	if (dict_find(dict, (char_u *)"minheight", -1) == NULL)
+	    wp->w_minheight = ch;
+	if (dict_find(dict, (char_u *)"maxheight", -1) == NULL)
+	    wp->w_maxheight = ch;
+image_done:
+	;
+    }
+    else if (wp->w_popup_imagep == NULL)
+    {
+	// Create a image placement with no backing images. This is so that it
+	// will affect the calculations of other popup images.
+	wp->w_popup_imagep = image_placement_new(NULL, wp->w_id,
+		iplace_use, true);
+
+	// Not really needed because we always update the position before
+	// drawing, but do it anyways.
+	if (wp->w_popup_imagep != NULL)
+	    image_placement_set_bounding_box(wp->w_popup_imagep,
+		    wp->w_winrow, wp->w_wincol, wp->w_height, wp->w_width);
+    }
+#endif
 
     di = dict_find(dict, (char_u *)"close", -1);
     if (di != NULL)
@@ -975,16 +1089,25 @@ apply_general_options(win_T *wp, dict_T *dict)
 		    str = tv_get_string(&li->li_tv);
 		    if (*str != NUL)
 		    {
-			vim_free(wp->w_border_highlight[i]);
-			wp->w_border_highlight[i] = vim_strsave(str);
+			char_u	*hl = vim_strsave(str);
+
+			if (hl != NULL)
+			{
+			    vim_free(wp->w_border_highlight[i]);
+			    wp->w_border_highlight[i] = hl;
+			}
 		    }
 		}
 		if (list->lv_len == 1 && wp->w_border_highlight[0] != NULL)
 		    for (i = 1; i < 4; ++i)
 		    {
-			vim_free(wp->w_border_highlight[i]);
-			wp->w_border_highlight[i] =
-					vim_strsave(wp->w_border_highlight[0]);
+			char_u	*hl = vim_strsave(wp->w_border_highlight[0]);
+
+			if (hl != NULL)
+			{
+			    vim_free(wp->w_border_highlight[i]);
+			    wp->w_border_highlight[i] = hl;
+			}
 		    }
 	    }
 	}
@@ -1066,8 +1189,14 @@ apply_general_options(win_T *wp, dict_T *dict)
 	}
 	if (ok)
 	{
-	    wp->w_popup_mask = di->di_tv.vval.v_list;
-	    ++wp->w_popup_mask->lv_refcount;
+	    // Use a copy, the List may be changed later.
+	    list_T *mask = list_copy(di->di_tv.vval.v_list, TRUE, TRUE,
+								 get_copyID());
+
+	    if (mask == NULL)
+		return FAIL;
+	    list_unref(wp->w_popup_mask);
+	    wp->w_popup_mask = mask;
 	    VIM_CLEAR(wp->w_popup_mask_cells);
 	}
 	else
@@ -1315,9 +1444,8 @@ popup_height(win_T *wp)
     int
 popup_width(win_T *wp)
 {
-    // w_leftcol is how many columns of the core are left of the screen
     // w_popup_rightoff is how many columns of the core are right of the screen
-    return wp->w_width + wp->w_leftcol
+    return wp->w_width
 	    + popup_extra_width(wp)
 	    + wp->w_popup_rightoff;
 }
@@ -1705,10 +1833,8 @@ popup_apply_winupdate_clip(win_T *wp, popup_clip_T *cl)
 	if (wp->w_height < 0)
 	    wp->w_height = 0;
 	if (cl->clip_top_content > 0)
-	{
+	    // w_winrow already points at the first visible row.
 	    wp->w_topline += cl->clip_top_content;
-	    wp->w_winrow += cl->clip_top_content;
-	}
     }
     if (wp->w_popup_leftclip > 0 || wp->w_popup_rightclip > 0)
     {
@@ -1730,6 +1856,70 @@ popup_apply_winupdate_clip(win_T *wp, popup_clip_T *cl)
 	}
     }
 }
+
+#ifdef FEAT_IMAGE_POPUP
+/*
+ * Position the image associated with this popup window (if any).
+ */
+    static void
+popup_position_image(win_T *wp)
+{
+    linenr_T	    row;
+    colnr_T	    col;
+
+    int iw, ih;
+
+    // Visible cell width and height of popup itself (not image!)
+    int	visible_width;
+    int	visible_height;
+
+    popup_clip_T clip;
+
+    if (wp->w_popup_imagep == NULL || wp->w_popup_flags & POPF_HIDDEN)
+	return;
+
+    image_placement_set_enable(wp->w_popup_imagep, true);
+
+    row = wp->w_winrow + wp->w_popup_border[0] + wp->w_popup_padding[0];
+    col = wp->w_wincol + wp->w_popup_border[3] + wp->w_popup_padding[3];
+
+    popup_compute_clip(wp, &clip);
+
+    if (wp->w_popup_imagep->img == NULL)
+	// Just set the bounding box
+	goto exit;
+
+    visible_width =
+	wp->w_width - clip.clip_left_content - clip.clip_right_content;
+    visible_height =
+	wp->w_height - clip.clip_top_content - clip.clip_bot_content;
+
+    if (visible_width < 0 || visible_height < 0)
+	return;
+
+    image_get_cell_dimensions(wp->w_popup_imagep->img, &iw, &ih);
+
+    // Must account for border and padding (only cells that have been clipped).
+    row -= wp->w_popup_border[0] - clip.eff_border[0];
+    row -= wp->w_popup_padding[0] - clip.eff_padding[0];
+
+    col -= wp->w_popup_border[3] - clip.eff_border[3];
+    col -= wp->w_popup_padding[3] - clip.eff_padding[3];
+
+    image_placement_set_offset(wp->w_popup_imagep,
+	    clip.clip_top_content, clip.clip_left_content);
+    image_placement_set_mask(wp->w_popup_imagep, col, row,
+	    visible_width, visible_height);
+exit:
+    // Add after the last placement with the same zindex (if any), to match
+    // popup window behaviour.
+    image_placement_set_zindex(wp->w_popup_imagep, wp->w_zindex);
+    image_placement_set_position(wp->w_popup_imagep, row, col);
+    image_placement_set_bounding_box(wp->w_popup_imagep,
+	    wp->w_winrow, wp->w_wincol, clip.eff_height, clip.eff_width);
+}
+#endif
+
 
 /*
  * Adjust the position and size of the popup to fit on the screen.
@@ -1808,7 +1998,16 @@ popup_adjust_position(win_T *wp)
 		prop_above_top = true;
 	    else
 	    {
-		popup_hide_for_textprop(wp);
+		if ((wp->w_popup_flags & POPF_HIDDEN) == 0)
+		{
+#ifdef FEAT_IMAGE_POPUP
+		    if (wp->w_popup_imagep != NULL)
+			image_placement_clear(wp->w_popup_imagep);
+#endif
+		    popup_hide_for_textprop(wp);
+		    if (wp->w_winrow + popup_height(wp) >= cmdline_row)
+			clear_cmdline = TRUE;
+		}
 		return;
 	    }
 	}
@@ -2028,10 +2227,9 @@ popup_adjust_position(win_T *wp)
 		shift_by -= truncate_shift;
 	    }
 
-	    // When wrapping is enabled and maxwidth is explicitly set,
-	    // don't shift beyond maxwidth - let the text wrap instead.
-	    if (wp->w_p_wrap && wp->w_maxwidth > 0
-				    && maxwidth + shift_by > wp->w_maxwidth)
+	    // When maxwidth is explicitly set, don't shift beyond it, the text
+	    // is wrapped or truncated instead.
+	    if (wp->w_maxwidth > 0 && maxwidth + shift_by > wp->w_maxwidth)
 		shift_by = wp->w_maxwidth - maxwidth;
 
 	    if (shift_by > 0)
@@ -2063,7 +2261,8 @@ popup_adjust_position(win_T *wp)
 	else
 	    ++lnum;
 
-	// do not use the width of lines we're not going to show
+	// stop at the last line that is going to be shown; the width was
+	// already computed above from every buffer line
 	if (maxheight > 0
 		   && (wp->w_firstline >= 0
 			       ? lnum - wp->w_topline
@@ -2088,11 +2287,11 @@ popup_adjust_position(win_T *wp)
     {
 	++right_extra;
 	++extra_width;
-	// make space for the scrollbar if needed, when lines wrap and when
-	// applying minwidth
+	// give up the right padding when the popup would not fit, when lines
+	// wrap and when applying minwidth
 	if (maxwidth + right_extra >= maxspace
 		&& (used_maxwidth || (minwidth > 0 && wp->w_width < minwidth)))
-	    maxwidth -= wp->w_popup_padding[1] + 1;
+	    maxwidth -= wp->w_popup_padding[1];
     }
 
     if (wp->w_popup_title != NULL && *wp->w_popup_title != NUL)
@@ -2146,13 +2345,10 @@ popup_adjust_position(win_T *wp)
 	    wp->w_wincol = leftoff;
 	else if (wp->w_popup_fixed)
 	{
-	    // "col" specifies the right edge, but popup doesn't fit, skip some
-	    // columns when displaying the window, minus left border and
-	    // padding.
-	    if (-leftoff > left_extra)
-		wp->w_leftcol = -leftoff - left_extra;
+	    // "col" specifies the right edge, but the popup doesn't fit.
+	    // Scroll the text instead of moving the border off the screen.
+	    wp->w_leftcol = -leftoff;
 	    wp->w_width -= wp->w_leftcol;
-	    wp->w_popup_leftoff = -leftoff;
 	    if (wp->w_width < 0)
 		wp->w_width = 0;
 	}
@@ -2259,9 +2455,17 @@ popup_adjust_position(win_T *wp)
 	if (wp->w_buffer->b_term == NULL || term_is_finished(wp->w_buffer))
 #endif
 	{
-	    wp->w_has_scrollbar = true;
-	    if (width_with_scrollbar > 0)
-		wp->w_width = width_with_scrollbar;
+	    // The width already accounts for a scrollbar that was there.
+	    if (!wp->w_has_scrollbar)
+	    {
+		wp->w_has_scrollbar = true;
+		if (width_with_scrollbar > 0)
+		    wp->w_width = width_with_scrollbar;
+		else
+		    // The width and the position were computed without the
+		    // scrollbar, reserve a column for it.
+		    ++extra_width;
+	    }
 	}
     }
 
@@ -2321,9 +2525,20 @@ popup_adjust_position(win_T *wp)
     // leaving stray decorations behind.
     if (popup_compute_clipwindow_offsets(wp))
     {
+#ifdef FEAT_IMAGE_POPUP
+	if (!(wp->w_popup_flags & POPF_HIDDEN))
+	    // Clear placement before hiding, like popup_hide()
+	    if (wp->w_popup_imagep != NULL)
+		image_placement_clear(wp->w_popup_imagep);
+#endif
+
 	popup_hide_for_textprop(wp);
 	return;
     }
+
+    // Make w_winrow the first visible screen row (>= 0); the clipped-off top
+    // rows are recorded in w_popup_topoff.
+    wp->w_winrow += wp->w_popup_topoff;
 
     wp->w_popup_last_changedtick = CHANGEDTICK(wp->w_buffer);
     if (win_valid(wp->w_popup_prop_win))
@@ -2346,6 +2561,10 @@ popup_adjust_position(win_T *wp)
 	    clear_cmdline = TRUE;
 	popup_mask_refresh = TRUE;
     }
+
+#ifdef FEAT_IMAGE_POPUP
+    popup_position_image(wp);
+#endif
 }
 
 typedef enum
@@ -3009,6 +3228,9 @@ popup_create(typval_T *argvars, typval_T *rettv, create_type_T type)
 		prev = prev->w_next;
 	    prev->w_next = wp;
 	}
+#ifdef FEAT_IMAGE_POPUP
+	wp->w_popup_flags |= POPF_GLOBAL;
+#endif
     }
 
     if (new_buffer && argvars != NULL)
@@ -3645,7 +3867,13 @@ popup_hide(win_T *wp)
 
     popup_save_area(wp, &old_area);
 
+#ifdef FEAT_IMAGE_POPUP
+    if (wp->w_popup_imagep != NULL)
+	image_placement_clear(wp->w_popup_imagep);
+#endif
+
     wp->w_popup_flags |= POPF_HIDDEN;
+
     // Do not decrement b_nwindows, we still reference the buffer.
     if (wp->w_winrow + popup_height(wp) >= cmdline_row)
 	clear_cmdline = TRUE;
@@ -3841,6 +4069,11 @@ popup_free(win_T *wp)
 
     popup_save_area(wp, &old_area);
 
+#ifdef FEAT_IMAGE_POPUP
+    if (wp->w_popup_imagep != NULL)
+	image_placement_free(wp->w_popup_imagep);
+#endif
+
     sign_undefine_by_name(popup_get_sign_name(wp), FALSE);
     wp->w_buffer->b_locked = FALSE;
     if (wp->w_winrow + popup_height(wp) >= cmdline_row)
@@ -3918,6 +4151,11 @@ popup_close(int id, int force)
 		first_popupwin = wp->w_next;
 	    else
 		prev->w_next = wp->w_next;
+#ifdef FEAT_TERMINAL
+	    // If the popup to be closed is opaque, terminal windows under
+	    // the popup should trigger a force repaint of their windows.
+	    redraw_win_under_opacity_popup(wp);
+#endif
 	    popup_free(wp);
 	    return OK;
 	}
@@ -3961,6 +4199,11 @@ popup_close_tabpage(tabpage_T *tp, int id, int force)
 		*root = wp->w_next;
 	    else
 		prev->w_next = wp->w_next;
+#ifdef FEAT_TERMINAL
+	    // If the popup to be closed is opaque, terminal windows under
+	    // the popup should trigger a force repaint of their windows.
+	    redraw_win_under_opacity_popup(wp);
+#endif
 	    popup_free(wp);
 	    return OK;
 	}
@@ -4007,6 +4250,7 @@ popup_save_style(win_T *wp, popup_style_snapshot_T *style)
     style->blend = wp->w_popup_blend;
     style->flags = wp->w_popup_flags;
     style->zindex = wp->w_zindex;
+    style->title = wp->w_popup_title;
     style->scrollbar_highlight = wp->w_scrollbar_highlight;
     style->thumb_highlight = wp->w_thumb_highlight;
     for (i = 0; i < 4; i++)
@@ -4023,6 +4267,7 @@ popup_style_changed(win_T *wp, popup_style_snapshot_T *style)
 
     if (style->firstline != wp->w_firstline
 	    || style->flags != wp->w_popup_flags
+	    || style->title != wp->w_popup_title
 	    || style->scrollbar_highlight != wp->w_scrollbar_highlight
 	    || style->thumb_highlight != wp->w_thumb_highlight)
 	return true;
@@ -4337,12 +4582,12 @@ popup_save_padding_screen(win_T *wp, popup_saved_screen_T *saved_screen)
 	++saved_screen->cols;
     }
 
-    saved_screen->lines = ALLOC_MULT(schar_T,
+    saved_screen->lines = ALLOC_CLEAR_MULT(schar_T,
 				  saved_screen->rows * saved_screen->cols);
-    saved_screen->attrs = ALLOC_MULT(int,
+    saved_screen->attrs = ALLOC_CLEAR_MULT(int,
 				  saved_screen->rows * saved_screen->cols);
     if (enc_utf8)
-	saved_screen->linesuc = ALLOC_MULT(u8char_T,
+	saved_screen->linesuc = ALLOC_CLEAR_MULT(u8char_T,
 				  saved_screen->rows * saved_screen->cols);
 
     if (saved_screen->lines == NULL || saved_screen->attrs == NULL)
@@ -4473,6 +4718,9 @@ f_popup_setoptions(typval_T *argvars, typval_T *rettv UNUSED)
     popup_style_snapshot_T old_style;
     int		need_redraw = FALSE;
     int		need_reposition = FALSE;
+
+    if (check_secure())
+	return;
 
     if (in_vim9script()
 	    && (check_for_number_arg(argvars, 0) == FAIL
@@ -4652,7 +4900,11 @@ get_padding_border(dict_T *dict, int *array, char *name)
     if (list == NULL)
 	return;
 
-    dict_add_list(dict, name, list);
+    if (dict_add_list(dict, name, list) == FAIL)
+    {
+	list_unref(list);
+	return;
+    }
     if (array[0] != 1 || array[1] != 1 || array[2] != 1 || array[3] != 1)
 	for (i = 0; i < 4; ++i)
 	    list_append_number(list, array[i]);
@@ -4679,7 +4931,11 @@ get_borderhighlight(dict_T *dict, win_T *wp)
     if (list == NULL)
 	return;
 
-    dict_add_list(dict, "borderhighlight", list);
+    if (dict_add_list(dict, "borderhighlight", list) == FAIL)
+    {
+	list_unref(list);
+	return;
+    }
     // When all highlights are NULL (cleared to empty list), return empty list.
     if (i == 4)
 	return;
@@ -4708,7 +4964,11 @@ get_borderchars(dict_T *dict, win_T *wp)
     if (list == NULL)
 	return;
 
-    dict_add_list(dict, "borderchars", list);
+    if (dict_add_list(dict, "borderchars", list) == FAIL)
+    {
+	list_unref(list);
+	return;
+    }
     for (i = 0; i < 8; ++i)
     {
 	len = mb_char2bytes(wp->w_border_char[i], buf);
@@ -4727,16 +4987,24 @@ get_moved_list(dict_T *dict, win_T *wp)
     list = list_alloc();
     if (list != NULL)
     {
-	dict_add_list(dict, "moved", list);
-	list_append_number(list, wp->w_popup_lnum);
-	list_append_number(list, wp->w_popup_mincol);
-	list_append_number(list, wp->w_popup_maxcol);
+	if (dict_add_list(dict, "moved", list) == FAIL)
+	    list_unref(list);
+	else
+	{
+	    list_append_number(list, wp->w_popup_lnum);
+	    list_append_number(list, wp->w_popup_mincol);
+	    list_append_number(list, wp->w_popup_maxcol);
+	}
     }
     list = list_alloc();
     if (list == NULL)
 	return;
 
-    dict_add_list(dict, "mousemoved", list);
+    if (dict_add_list(dict, "mousemoved", list) == FAIL)
+    {
+	list_unref(list);
+	return;
+    }
     list_append_number(list, wp->w_popup_mouse_row);
     list_append_number(list, wp->w_popup_mouse_mincol);
     list_append_number(list, wp->w_popup_mouse_maxcol);
@@ -4787,6 +5055,17 @@ f_popup_getoptions(typval_T *argvars, typval_T *rettv)
 	dict_add_number(dict, "textpropwin", wp->w_popup_prop_win->w_id);
 	dict_add_number(dict, "textpropid", wp->w_popup_prop_id);
     }
+
+#ifdef FEAT_IMAGE_POPUP
+    if (wp->w_popup_imagep != NULL && wp->w_popup_imagep->img != NULL)
+    {
+	dict_T *img_dict = get_image_info(wp->w_popup_imagep->img);
+
+	if (dict_add_dict(dict, "image", img_dict) == FAIL)
+	    dict_unref(img_dict);
+    }
+#endif
+
     dict_add_string(dict, "title", wp->w_popup_title);
     dict_add_number(dict, "wrap", wp->w_p_wrap);
     dict_add_number(dict, "drag", (wp->w_popup_flags & POPF_DRAG) != 0);
@@ -5041,6 +5320,13 @@ popup_do_filter(int c)
     if (popup_is_popup(curwin) && curbuf->b_term != NULL)
 	return FALSE;
 #endif
+
+    // Vim is waiting for a key at a prompt of its own, the key is not meant
+    // for a popup filter. MODE_HITRETURN includes MODE_NORMAL, thus the
+    // filter mode check below would match.
+    if (State == MODE_HITRETURN || State == MODE_ASKMORE
+	    || State == MODE_CONFIRM || State == MODE_EXTERNCMD)
+	return FALSE;
 
     if (recursive)
 	return FALSE;
@@ -5317,6 +5603,34 @@ popup_need_position_adjust(win_T *wp)
     return wp->w_cursor.lnum != wp->w_popup_last_curline;
 }
 
+/*
+ * Make popup_need_position_adjust() return TRUE for popup "wp" when it follows
+ * a text property in buffer "buf".
+ */
+    static void
+popup_textprop_removed_win(win_T *wp, buf_T *buf)
+{
+    if (wp->w_popup_prop_type > 0 && win_valid(wp->w_popup_prop_win)
+				    && wp->w_popup_prop_win->w_buffer == buf)
+	wp->w_popup_prop_changedtick = -1;
+}
+
+/*
+ * Text properties were removed from buffer "buf": a popup that follows a
+ * text property may have to be hidden, recompute its position when
+ * redrawing.  Removing a text property does not change b:changedtick.
+ */
+    void
+popup_textprop_removed(buf_T *buf)
+{
+    win_T	*wp;
+
+    FOR_ALL_POPUPWINS(wp)
+	popup_textprop_removed_win(wp, buf);
+    FOR_ALL_POPUPWINS_IN_TAB(curtab, wp)
+	popup_textprop_removed_win(wp, buf);
+}
+
 // Cached array with max zindex of opacity popups covering each cell.
 // Allocated in may_update_popup_mask() when opacity popups exist.
 static short *opacity_zindex = NULL;
@@ -5340,8 +5654,11 @@ popup_mark_opacity_zindex(win_T *wp)
 
     width = popup_width(wp);
     height = popup_height(wp);
+    // w_winrow/w_wincol are visible cells (>= 0); w_popup_topoff rows are
+    // clipped off the top.
     for (r = wp->w_winrow;
-		       r < wp->w_winrow + height && r < screen_Rows; ++r)
+		       r < wp->w_winrow + height - wp->w_popup_topoff
+						&& r < screen_Rows; ++r)
 	for (c = wp->w_wincol;
 		 c < wp->w_wincol + width - wp->w_popup_leftoff
 						&& c < screen_Columns; ++c)
@@ -5377,7 +5694,7 @@ redraw_win_under_opacity_popup(win_T *wp)
 	// Check across the full width of the popup to find all underlying
 	// windows (e.g., when the popup spans a vertical split).
 	for (col = wp->w_wincol;
-		       col < wp->w_wincol + width && col < screen_Columns; ++col)
+		col < wp->w_wincol + width && col < screen_Columns; ++col)
 	{
 	    int	    line_cp = r;
 	    int	    col_cp = col;
@@ -5391,10 +5708,21 @@ redraw_win_under_opacity_popup(win_T *wp)
 		{
 		    linenr_T lnum;
 
-		    (void)mouse_comp_pos(twp, &line_cp, &col_cp, &lnum, NULL);
-		    // Called from inside update_screen(); raising must_redraw
-		    // would loop the outer redraw indefinitely.
-		    redraw_win_range_now(twp, lnum, lnum);
+#ifdef FEAT_TERMINAL
+		    // A terminal only repaints vterm-damaged rows; force a
+		    // full repaint so the opacity blend sees the true
+		    // background, not stale blended cells.
+		    if (term_do_update_window(twp))
+			twp->w_redr_type = UPD_NOT_VALID;
+		    else
+#endif
+		    {
+			(void)mouse_comp_pos(twp, &line_cp, &col_cp, &lnum,
+									NULL);
+			// Called from inside update_screen(); raising
+			// must_redraw would loop the outer redraw indefinitely.
+			redraw_win_range_now(twp, lnum, lnum);
+		    }
 		}
 		else if (line_cp == twp->w_height)
 		    // Status bar line: mark for redraw to prevent
@@ -5626,7 +5954,7 @@ may_update_popup_mask(int type)
 	    continue;
 
 	{
-	    int mask_start = wp->w_winrow + wp->w_popup_topoff;
+	    int mask_start = wp->w_winrow;
 	    int mask_end = mask_start + height;
 	    int mask_col_start = wp->w_wincol + wp->w_popup_leftclip;
 	    int mask_col_end = wp->w_wincol + width - wp->w_popup_leftoff
@@ -5807,6 +6135,10 @@ draw_opacity_padding_cell(
 	int		pad_start_col,
 	int		pad_end_col)
 {
+    if (LineOffset == NULL || ScreenLines == NULL || ScreenAttrs == NULL
+	    || (enc_utf8 && ScreenLinesUC == NULL))
+	return;
+
     int off = LineOffset[row] + col;
     int r = row - saved_screen->start_row;
     int c = col - saved_screen->start_col;
@@ -5827,8 +6159,7 @@ draw_opacity_padding_cell(
 	    // saved data may not contain a reliable right-half marker.
 	    if (base_off >= 0)
 	    {
-		if (ScreenLinesUC != NULL
-			&& ScreenLinesUC[base_off] != 0
+		if (ScreenLinesUC[base_off] != 0
 			&& utf_char2cells(ScreenLinesUC[base_off]) == 2
 			&& ScreenLines[off] == 0)
 		    wide_prev = TRUE;
@@ -5847,8 +6178,7 @@ draw_opacity_padding_cell(
 		// overwrite it. Use the base screen cell if available.
 		if (base_col < pad_start_col)
 		{
-		    if (ScreenLinesUC != NULL
-			    && ScreenLinesUC[base_off] != 0
+		    if (ScreenLinesUC[base_off] != 0
 			    && utf_char2cells(ScreenLinesUC[base_off]) == 2)
 		    {
 			// The left half still has the wide char on screen.
@@ -5928,7 +6258,7 @@ draw_opacity_padding_cell(
 		    // wide char may have an unreliable attr value.
 		    ScreenLines[off] = ' ';
 		    ScreenAttrs[off] = saved_screen->attrs[base_save_off];
-		    if (enc_utf8 && ScreenLinesUC != NULL)
+		    if (enc_utf8)
 			ScreenLinesUC[off] = 0;
 		    int popup_attr_val = get_win_attr(screen_opacity_popup);
 		    int blend = screen_opacity_popup->w_popup_blend;
@@ -5966,8 +6296,9 @@ draw_opacity_padding_cell(
 	}
 	ScreenLines[off] = saved_screen->lines[save_off];
 	ScreenAttrs[off] = saved_screen->attrs[save_off];
-	if (enc_utf8 && saved_screen->linesuc != NULL)
-	    ScreenLinesUC[off] = saved_screen->linesuc[save_off];
+	if (enc_utf8)
+	    ScreenLinesUC[off] = saved_screen->linesuc != NULL
+					? saved_screen->linesuc[save_off] : 0;
 
 	// If the saved character is wide and would extend past the padding
 	// area into the content area, replace with a space to avoid
@@ -6061,6 +6392,7 @@ update_popups(void (*win_update)(win_T *wp))
     base_screen_rows = 0;
     base_screen_cols = 0;
 #endif
+
     while ((wp = find_next_popup(TRUE, POPUP_HANDLED_5)) != NULL)
     {
 	int	    title_len = 0;
@@ -6152,7 +6484,8 @@ update_popups(void (*win_update)(win_T *wp))
 							- wp->w_popup_leftoff;
 	if (wp->w_wincol + left_extra < 0)
 	    left_extra = -wp->w_wincol;
-	wp->w_winrow += top_off;
+	// Move to the content top, skipping any clipped top border/padding.
+	wp->w_winrow += MAX(top_off - wp->w_popup_topoff, 0);
 	wp->w_wincol += left_extra;
 
 	// Draw the popup text, unless it's off screen.
@@ -6185,14 +6518,8 @@ update_popups(void (*win_update)(win_T *wp))
 		wp->w_cursor.lnum = wp->w_botline - 1;
 	}
 
-	wp->w_winrow -= top_off;
+	wp->w_winrow -= MAX(top_off - wp->w_popup_topoff, 0);
 	wp->w_wincol -= left_extra;
-
-	// "clipwindow" with top-clip shifts all popup decorations down so the
-	// first visible row of the popup lands at the host window's top edge.
-	// Apply the shift before drawing borders/padding/etc. and restore at
-	// the end of this popup's iteration.
-	wp->w_winrow += wp->w_popup_topoff;
 
 	// Add offset for border and padding if not done already.
 	if ((wp->w_flags & WFLAG_WCOL_OFF_ADDED) == 0)
@@ -6500,7 +6827,7 @@ update_popups(void (*win_update)(win_T *wp))
 	    if (do_padding && cl.eff_padding[1] > 0)
 	    {
 		int pad_col_start = wincol + wp->w_popup_border[3]
-			+ wp->w_popup_padding[3] + wp->w_width + wp->w_leftcol;
+			+ wp->w_popup_padding[3] + wp->w_width;
 		int pad_col_end = pad_col_start + wp->w_popup_padding[1];
 
 		if (screen_opacity_popup != NULL && saved_screen.lines != NULL)
@@ -6595,9 +6922,9 @@ update_popups(void (*win_update)(win_T *wp))
 	if (override_success)
 	    pop_highlight_overrides();
 
-	// Undo the topoff shift applied before drawing the borders so the
-	// next iteration sees the popup's logical winrow.
-	wp->w_winrow -= wp->w_popup_topoff;
+#ifdef FEAT_IMAGE_POPUP
+	popup_position_image(wp);
+#endif
     }
 
 #ifdef FEAT_PROP_POPUP
@@ -6701,6 +7028,40 @@ popup_find_info_window(void)
     return NULL;
 }
 #endif
+
+/*
+ * Scroll the completion info popup one line (by_page false) or one page
+ * (by_page true); "dir" negative scrolls up, positive down.
+ * Returns true when an info popup was found.
+ */
+    bool
+popup_scroll_info(int dir, bool by_page)
+{
+#ifdef FEAT_QUICKFIX
+    win_T	*wp = popup_find_info_window();
+    int		by;
+    linenr_T	new_topline;
+
+    if (wp == NULL)
+	return false;
+
+    by = by_page ? (wp->w_height > 2 ? wp->w_height - 1 : 1) : 1;
+    new_topline = wp->w_topline + (dir < 0 ? -by : by);
+    if (new_topline < 1)
+	new_topline = 1;
+    if (new_topline > wp->w_buffer->b_ml.ml_line_count)
+	new_topline = wp->w_buffer->b_ml.ml_line_count;
+    if (new_topline != wp->w_topline)
+    {
+	set_topline(wp, new_topline);
+	popup_set_firstline(wp);
+	redraw_win_later(wp, UPD_NOT_VALID);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
 
     void
 f_popup_findecho(typval_T *argvars UNUSED, typval_T *rettv)

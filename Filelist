@@ -3,12 +3,13 @@
 
 # Source files for all source archives.
 SRC_ALL =	\
-		.cirrus.yml \
-		.gitattributes \
 		.git-blame-ignore-revs \
-		.github/MAINTAINERS \
+		.gitattributes \
 		.github/ISSUE_TEMPLATE/bug_report.yml \
 		.github/ISSUE_TEMPLATE/feature_request.md \
+		.github/MAINTAINERS \
+		.github/pull_request_template.md \
+		.github/workflows/ci-cygwin.yml \
 		.github/workflows/ci-linux.yml \
 		.github/workflows/ci-linux_asan.yml \
 		.github/workflows/ci-macos.yml \
@@ -16,7 +17,6 @@ SRC_ALL =	\
 		.github/workflows/ci.yml \
 		.github/workflows/codeql-analysis.yml \
 		.github/workflows/coverity.yml \
-		.github/workflows/link-check.yml \
 		.github/actions/build_vim_on_linux/action.yml \
 		.github/actions/test_artifacts/action.yml \
 		.github/dependabot.yml \
@@ -25,16 +25,16 @@ SRC_ALL =	\
 		.clang-format \
 		.codecov.yml \
 		.editorconfig \
+		CODE_OF_CONDUCT.md \
 		ci/config.mk*.sed \
 		ci/gen_testset.py \
-		ci/if_ver*.vim \
 		ci/if_feat_check.vim \
-		ci/lychee.toml \
-		ci/setup-xvfb.sh \
+		ci/if_ver*.vim \
 		ci/remove_snap.sh \
-		ci/ddebs.list \
-		ci/pinned-pkgs \
+		ci/setup-weston.sh \
+		ci/setup-xvfb.sh \
 		src/Make_all.mak \
+		src/Make_tags.mak \
 		src/README.md \
 		src/alloc.c \
 		src/alloc.h \
@@ -93,9 +93,17 @@ SRC_ALL =	\
 		src/gui.h \
 		src/gui_beval.c \
 		src/hardcopy.c \
+		src/hardcopy.h \
+		src/hardcopy_pango.c \
+		src/hardcopy_postscript.c \
+		src/hardcopy_postscript.h \
 		src/hashtab.c \
 		src/help.c \
 		src/highlight.c \
+		src/image.c \
+		src/image.h \
+		src/image_kitty.c \
+		src/image_sixel.c \
 		src/indent.c \
 		src/insexpand.c \
 		src/job.c \
@@ -195,6 +203,8 @@ SRC_ALL =	\
 		src/xxd/xxd.c \
 		src/testdir/*.in \
 		src/testdir/*.py \
+		src/testdir/AGENTS.md \
+		src/testdir/AGENTS_AREAS.md \
 		src/testdir/Make_all.mak \
 		src/testdir/README.txt \
 		src/testdir/commondumps.vim \
@@ -308,9 +318,14 @@ SRC_ALL =	\
 		src/proto/gui.pro \
 		src/proto/gui_beval.pro \
 		src/proto/hardcopy.pro \
+		src/proto/hardcopy_pango.pro \
+		src/proto/hardcopy_postscript.pro \
 		src/proto/hashtab.pro \
 		src/proto/help.pro \
 		src/proto/highlight.pro \
+		src/proto/image.pro \
+		src/proto/image_kitty.pro \
+		src/proto/image_sixel.pro \
 		src/proto/indent.pro \
 		src/proto/insexpand.pro \
 		src/proto/job.pro \
@@ -507,6 +522,14 @@ SRC_UNIX =	\
 		src/gui_gtk4.c \
 		src/gui_gtk4_f.c \
 		src/gui_gtk4_f.h \
+		src/gui_gtk4_cb.c \
+		src/gui_gtk4_cb.h \
+		src/gui_gtk4_da.c \
+		src/gui_gtk4_da.h \
+		src/gui_gtk4_tb.c \
+		src/gui_gtk4_tb.h \
+		src/gui_gtk4_menu.c \
+		src/gui_gtk4_menu.h \
 		src/gui_gtk_res.xml \
 		src/gui_motif.c \
 		src/gui_xmdlg.c \
@@ -652,13 +675,7 @@ SRC_DOS =	\
 		src/tee/tee.c \
 		src/xxd/Make_ming.mak \
 		src/xxd/Make_mvc.mak \
-		nsis/auxiliary.nsh \
-		nsis/gvim.nsi \
-		nsis/Makefile \
-		nsis/Make_mvc.mak \
 		nsis/README.txt \
-		nsis/lang/*.nsi \
-		nsis/lang/README.txt \
 		uninstall.txt \
 
 # Source files for MS Windows without CR/LF translation (also in the extra archive).
@@ -676,7 +693,6 @@ SRC_DOS_BIN =	\
 		src/xpm/x86/lib-vc14/libXpm.lib \
 		src/xpm/x86/lib/libXpm.a \
 		runtime/bitmaps/vim.ico \
-		nsis/icons.zip \
 
 # Source files for Amiga, DOS, etc. (also in the extra archive).
 SRC_AMI_DOS =	\
@@ -1127,6 +1143,7 @@ LANG_GEN = \
 		runtime/doc/*-sv.UTF-8.1 \
 		runtime/doc/*-tr.1 \
 		runtime/doc/*-tr.UTF-8.1 \
+		runtime/doc/*-zh_CN.UTF-8.1 \
 		runtime/lang/README.txt \
 		runtime/lang/Makefile \
 		runtime/lang/Make_all.mak \

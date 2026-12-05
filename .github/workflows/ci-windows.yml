@@ -60,14 +60,14 @@ jobs:
       matrix:
         include:
           - { features: HUGE,   toolchain: msvc,  VIMDLL: no,  GUI: no,  arch: x64, python3: stable }
-          - { features: HUGE,   toolchain: mingw, VIMDLL: yes, GUI: yes, arch: x86, python3: stable, coverage: yes }
+          - { features: HUGE,   toolchain: mingw, VIMDLL: yes, GUI: yes, arch: x64, python3: stable, coverage: yes }
           - { features: HUGE,   toolchain: msvc,  VIMDLL: no,  GUI: yes, arch: x86 }
           - { features: HUGE,   toolchain: mingw, VIMDLL: yes, GUI: no,  arch: x64, coverage: yes }
           - { features: HUGE,   toolchain: msvc,  VIMDLL: no,  GUI: no,  arch: x64, ttytype: conpty }
           - { features: NORMAL, toolchain: msvc,  VIMDLL: yes, GUI: no,  arch: x86 }
           - { features: NORMAL, toolchain: mingw, VIMDLL: no,  GUI: yes, arch: x64 }
           - { features: TINY,   toolchain: msvc,  VIMDLL: yes, GUI: yes, arch: x64 }
-          - { features: TINY,   toolchain: mingw, VIMDLL: no,  GUI: no,  arch: x86 }
+          - { features: TINY,   toolchain: mingw, VIMDLL: no,  GUI: no,  arch: x64 }
 
     steps:
       - name: Initialize
@@ -90,7 +90,6 @@ jobs:
             echo "VCARCH=x86" >> $GITHUB_ENV
             echo "WARCH=ia32" >> $GITHUB_ENV
             echo "BITS=32" >> $GITHUB_ENV
-            echo "MSYSTEM=MINGW32" >> $GITHUB_ENV
           fi
 
           echo "VCVARSALL=$(vswhere -products \* -latest -property installationPath)\\VC\\Auxiliary\\Build\\vcvarsall.bat" >> $GITHUB_ENV
@@ -99,6 +98,10 @@ jobs:
               choco install python2 --no-progress --forcex86
             else
               choco install python2 --no-progress
+            fi
+            if [ ! -x "/c/Python27/python.exe" ]; then
+              echo "::error::python2 was not installed at C:\\Python27\\python.exe (Chocolatey repository may have returned 504; try re-running the job)"
+            exit 1
             fi
           fi
           python3_dir=$(cat "/proc/$cygreg/HKEY_LOCAL_MACHINE/SOFTWARE/Python/PythonCore/${PYTHON3_VER_DOT}$pyreg/InstallPath/@")
@@ -117,7 +120,7 @@ jobs:
           echo "SODIUM_DIR=${SODIUM_DIR}" >> $GITHUB_ENV
           echo "GETTEXT_PATH=D:\gettext${{ matrix.arch == 'x64' && '64' || '32' }}" >> $GITHUB_ENV
 
-      - uses: msys2/setup-msys2@v2.31.1
+      - uses: msys2/setup-msys2@v2.33.0
         if: matrix.toolchain == 'mingw'
         with:
           update: true
@@ -128,7 +131,7 @@ jobs:
           release: false
 
       - name: Checkout repository from GitHub
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.1
 
       - name: Create a list of download URLs
         shell: cmd
@@ -141,7 +144,7 @@ jobs:
           echo %GETTEXT64_URL%>> urls.txt
 
       - name: Cache downloaded files
-        uses: actions/cache@v5.0.5
+        uses: actions/cache@v6.1.0
         with:
           path: downloads
           key: ${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('urls.txt') }}
@@ -192,6 +195,12 @@ jobs:
             curl -f -L %1 -o %2 || exit 1
           )
           goto :eof
+
+      - name: Copy src directory to src2
+        if: matrix.GUI == 'no' || matrix.VIMDLL == 'yes'
+        shell: cmd
+        run: |
+          xcopy src src2\ /E > nul
 
       - name: Build (MSVC)
         if: matrix.toolchain == 'msvc'
@@ -306,40 +315,44 @@ jobs:
       #      fi
       #    fi
 
-      - name: Test and show the result of testing gVim
-        if: matrix.GUI == 'yes' || matrix.VIMDLL == 'yes'
-        shell: cmd
-        timeout-minutes: 15
-        run: |
-          PATH %LUA_DIR%;C:\msys64\%MSYSTEM%\bin;%PYTHON3_DIR%;%PATH%;%SODIUM_LIB%
-          call "%VCVARSALL%" %VCARCH%
+      - parallel:
+        # Run gvim tests and vim tests in parallel
 
-          echo %COL_GREEN%Test gVim:%COL_RESET%
-          cd src\testdir
-          if "${{ matrix.GUI }}"=="yes" (
-            nmake -nologo -f Make_mvc.mak VIMPROG=..\gvim || exit 1
-          ) else (
-            @rem Run only tiny tests.
-            nmake -nologo -f Make_mvc.mak tiny VIMPROG=..\gvim  || exit 1
-          )
+        - name: Test and show the result of testing gVim
+          if: matrix.GUI == 'yes' || matrix.VIMDLL == 'yes'
+          shell: cmd
+          timeout-minutes: 15
+          run: |
+            PATH %LUA_DIR%;C:\msys64\%MSYSTEM%\bin;%PYTHON3_DIR%;%PATH%;%SODIUM_LIB%
+            call "%VCVARSALL%" %VCARCH%
 
-      - name: Test and show the result of testing Vim
-        if: matrix.GUI == 'no' || matrix.VIMDLL == 'yes'
-        shell: cmd
-        timeout-minutes: 15
-        run: |
-          PATH %LUA_DIR%;C:\msys64\%MSYSTEM%\bin;%PYTHON3_DIR%;%PATH%;%SODIUM_LIB%
-          call "%VCVARSALL%" %VCARCH%
+            echo %COL_GREEN%Test gVim:%COL_RESET%
+            cd src\testdir
+            if "${{ matrix.features }}"=="TINY" (
+              @rem Run only tiny tests.
+              nmake -nologo -f Make_mvc.mak tiny VIMPROG=..\gvim  || exit 1
+            ) else (
+              nmake -nologo -f Make_mvc.mak VIMPROG=..\gvim || exit 1
+            )
 
-          echo %COL_GREEN%Test Vim:%COL_RESET%
-          cd src\testdir
-          nmake -nologo -f Make_mvc.mak clean
-          if "${{ matrix.GUI }}"=="no" (
-            nmake -nologo -f Make_mvc.mak VIMPROG=..\vim || exit 1
-          ) else (
-            @rem Run only tiny tests.
-            nmake -nologo -f Make_mvc.mak tiny VIMPROG=..\vim  || exit 1
-          )
+        - name: Test and show the result of testing Vim
+          if: matrix.GUI == 'no' || matrix.VIMDLL == 'yes'
+          shell: cmd
+          timeout-minutes: 15
+          run: |
+            PATH %LUA_DIR%;C:\msys64\%MSYSTEM%\bin;%PYTHON3_DIR%;%PATH%;%SODIUM_LIB%
+            call "%VCVARSALL%" %VCARCH%
+
+            echo %COL_GREEN%Test Vim:%COL_RESET%
+            @rem The gvim tests run in parallel: use separate .gcda files.
+            if "${{ matrix.coverage }}"=="yes" set GCOV_PREFIX=%GITHUB_WORKSPACE%\gcov-vim
+            cd src2\testdir
+            if "${{ matrix.features }}"=="TINY" (
+              @rem Run only tiny tests.
+              nmake -nologo -f Make_mvc.mak tiny VIMPROG=..\..\src\vim  || exit 1
+            ) else (
+              nmake -nologo -f Make_mvc.mak VIMPROG=..\..\src\vim || exit 1
+            )
 
       - name: Upload failed test artifacts
         if: ${{ !cancelled() }}
@@ -350,12 +363,19 @@ jobs:
         shell: msys2 {0}
         run: |
           cd src
+          if [ -d ../gcov-vim ]; then
+            # Merge the .gcda files of the vim tests into those in src.
+            gcda_dir=$(dirname "$(find ../gcov-vim -name '*.gcda' | head -1)")
+            obj_dir=$(basename "$gcda_dir")
+            gcov-tool merge -o ../gcov-merged "$obj_dir" "$gcda_dir"
+            cp ../gcov-merged/*.gcda "$obj_dir"/
+          fi
           find . -type f -name '*.gcno' -exec gcov -pb {} + || true
 
       - name: Codecov
         timeout-minutes: 20
         if: matrix.coverage
-        uses: codecov/codecov-action@v6
+        uses: codecov/codecov-action@v7
         with:
           directory: src
           flags: windows,${{ matrix.toolchain }}-${{ matrix.arch }}-${{ matrix.features }}

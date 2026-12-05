@@ -26,12 +26,6 @@
 
 #include "os_unixx.h"	    // unix includes for os_unix.c only
 
-#ifdef HAVE_SHM_OPEN
-# include <sys/mman.h>
-# include <sys/stat.h>
-# include <fcntl.h>
-#endif
-
 #ifdef USE_XSMP
 # include <X11/SM/SMlib.h>
 #endif
@@ -2830,7 +2824,7 @@ mch_FullName(
 						   && STRCMP(fname, ".") != 0)
 	{
 	    STRCPY(buf + buflen, PATHSEPSTR);
-	    buflen += STRLEN_LITERAL(PATHSEPSTR);
+	    buflen += sizeof(PATHSEP);
 	}
 #endif
     }
@@ -2856,9 +2850,9 @@ mch_FullName(
 mch_isFullName(char_u *fname)
 {
 #ifdef VMS
-    return ( fname[0] == '/'	       || fname[0] == '.'	    ||
-	     strchr((char *)fname,':') || strchr((char *)fname,'"') ||
-	    (strchr((char *)fname,'[') && strchr((char *)fname,']'))||
+    return ( fname[0] == '/'	       || fname[0] == '.'	     ||
+	     strchr((char *)fname,':') || strchr((char *)fname,'"')  ||
+	    (strchr((char *)fname,'[') && strchr((char *)fname,']')) ||
 	    (strchr((char *)fname,'<') && strchr((char *)fname,'>'))   );
 #else
     return (*fname == '/' || *fname == '~');
@@ -3669,7 +3663,6 @@ mch_exit(int r)
     if (!gui.in_use)
 #endif
     {
-	settmode(TMODE_COOK);
 	if (!is_not_a_term())
 	{
 	    // restore xterm title and icon name
@@ -3681,14 +3674,16 @@ mch_exit(int r)
 	 * When t_ti is not empty but it doesn't cause swapping terminal
 	 * pages, need to output a newline when msg_didout is set.  But when
 	 * t_ti does swap pages it should not go to the shell page.  Do this
-	 * before stoptermcap().
+	 * before stoptermcap().  out_char() adds CR before NL even in raw
+	 * mode.
 	 */
 	if (swapping_screen() && !newline_on_exit)
 	    exit_scroll();
 
-	// Stop termcap: May need to check for T_CRV response, which
-	// requires RAW mode.
+	// Handle pending terminal responses before restoring cooked mode,
+	// otherwise they may be echoed as typed text.
 	stoptermcap();
+	settmode(TMODE_COOK);
 
 	/*
 	 * A newline is only required after a message in the alternate screen.
@@ -4406,22 +4401,24 @@ mch_get_shellsize(void)
     return OK;
 }
 
+# if defined(FEAT_EVAL) || defined(FEAT_IMAGE)
 /*
- * Try to get the current terminal cell size.
- * On failure, returns -1x-1
+ * Try to get the current terminal cell size. May return -1 x -1.
  */
     void
 mch_calc_cell_size(struct cellsize *cs_out)
 {
-   // get current tty size.
-   struct winsize ws;
-   int fd = 1;
-   int retval = -1;
-   retval = ioctl(fd, TIOCGWINSZ, &ws);
+   struct winsize   ws;
+   int		    retval;
+   int		    x_cell_size;
+   int		    y_cell_size;
 
-# ifdef FEAT_EVAL
+   // If fd is not a terminal, then -1 is returned
+   retval = ioctl(read_cmd_fd, TIOCGWINSZ, &ws);
+
+#  ifdef FEAT_EVAL
    ch_log(NULL, "ioctl(TIOCGWINSZ) %s", retval == 0 ? "success" : "failed");
-# endif
+#  endif
 
    if (retval == -1 || ws.ws_col == 0 || ws.ws_row == 0)
    {
@@ -4430,18 +4427,25 @@ mch_calc_cell_size(struct cellsize *cs_out)
 	return;
    }
 
-   // calculate parent tty's pixel per cell.
-   int x_cell_size = ws.ws_xpixel / ws.ws_col;
-   int y_cell_size = ws.ws_ypixel / ws.ws_row;
+   // Calculate parent tty's pixel per cell.
+   x_cell_size = ws.ws_xpixel / ws.ws_col;
+   y_cell_size = ws.ws_ypixel / ws.ws_row;
 
-   // calculate current tty's pixel
-   cs_out->cs_xpixel = x_cell_size;
-   cs_out->cs_ypixel = y_cell_size;
+   cs_out->cs_xpixel = x_cell_size > 0 ? x_cell_size : -1;
+   cs_out->cs_ypixel = y_cell_size > 0 ? y_cell_size : -1;
 
-# ifdef FEAT_EVAL
-   ch_log(NULL, "Got cell pixel size with TIOCGWINSZ: %d x %d", x_cell_size, y_cell_size);
-# endif
+   // Some terminals do not handle TIOCGWINSZ, send CSI 14 t (query terminal
+   // size in pixels), and CSI 16 t (less common, gets cell size in pixels
+   // directly).
+   if (x_cell_size <= 0 || y_cell_size <= 0)
+   {
+       // Default to 8x16 pixels for now until we receive a response.
+       OUT_STR("\033[14t");
+       OUT_STR("\033[16t");
+       out_flush();
+   }
 }
+# endif
 
 # if defined(FEAT_TERMINAL)
 /*
@@ -4462,22 +4466,8 @@ mch_report_winsize(int fd, int rows, int cols)
 
     ws.ws_col = cols;
     ws.ws_row = rows;
-
-    // calculate and set tty pixel size
-    struct cellsize cs;
-    mch_calc_cell_size(&cs);
-
-    if (cs.cs_xpixel == -1)
-    {
-	// failed get pixel size.
-	ws.ws_xpixel = 0;
-	ws.ws_ypixel = 0;
-    }
-    else
-    {
-	ws.ws_xpixel = cols * cs.cs_xpixel;
-	ws.ws_ypixel = rows * cs.cs_ypixel;
-    }
+    ws.ws_xpixel = cols * cell_width;
+    ws.ws_ypixel = rows * cell_height;
 
     retval = ioctl(tty_fd, TIOCSWINSZ, &ws);
     ch_log(NULL, "ioctl(TIOCSWINSZ) %s", retval == 0 ? "success" : "failed");
@@ -5904,7 +5894,8 @@ mch_get_cmd_output_direct(
 	n = (int)read(fd_out[0], buf, sizeof(buf));
 	if (n <= 0)
 	    break;
-	ga_grow(&ga, n);
+	if (ga_grow(&ga, n) == FAIL)
+	    break;
 	mch_memmove((char *)ga.ga_data + ga.ga_len, buf, n);
 	ga.ga_len += n;
     }
@@ -6669,7 +6660,7 @@ RealWaitForChar(int fd, long msec, int *check_for_gpm UNUSED, int *interrupted)
 # endif
 # ifndef HAVE_SELECT
 			// each channel may use in, out and err
-	struct pollfd   fds[7 + 3 * MAX_OPEN_CHANNELS];
+	struct pollfd   fds[7 + 3 * MAX_OPEN_CHANNELS + 2 * MAX_CLIENT_CHANNELS];
 	int		nfd;
 #  ifdef FEAT_WAYLAND_CLIPBOARD
 	int             wayland_idx = -1;
@@ -7094,7 +7085,7 @@ mch_expand_wildcards(
     static int	did_find_nul = FALSE;
     int		ampersand = FALSE;
 				// vimglob() function to define for Posix shell
-    static string_T sh_vimglob_func = STR_LITERAL_INIT("vimglob() { while [ $# -ge 1 ]; do echo \"$1\"; shift; done }; vimglob >");
+    static string_T sh_vimglob_func = STR_LITERAL_INIT("vimglob() { while [ $# -ge 1 ]; do printf '%s\n' \"$1\"; shift; done }; vimglob >");
 				// vimglob() function with globstar setting enabled, only for bash >= 4.X
     static string_T sh_globstar_opt = STR_LITERAL_INIT("[[ ${BASH_VERSINFO[0]} -ge 4 ]] && shopt -s globstar; ");
 
@@ -9039,44 +9030,3 @@ start_timeout(long msec)
 }
 # endif // PROF_NSEC
 #endif  // FEAT_RELTIME
-
-/*
- * Create an anonymous/temporary file/object and return its file descriptor.
- * Returns -1 on error.
- */
-    int
-mch_create_anon_file(void)
-{
-    int fd = -1;
-#ifdef HAVE_SHM_OPEN
-    const char template[] = "/vimXXXXXX";
-
-    for (int i = 0; i < 100; i++)
-    {
-	mch_get_random((char_u*)template + 4, 6);
-
-	errno = 0;
-	fd = shm_open(template, O_CREAT | O_RDWR | O_EXCL, 0600);
-
-	if (fd >= 0 || errno != EEXIST)
-	    break;
-    }
-    // Remove object name from namespace
-    shm_unlink(template);
-#endif
-    // Last resort
-    if (fd == -1)
-    {
-	char_u	*tempname;
-	// get a name for the temp file
-	if ((tempname = vim_tempname('w', FALSE)) == NULL)
-	{
-	    emsg(_(e_cant_get_temp_file_name));
-	    return -1;
-	}
-	fd = mch_open((char *)tempname, O_CREAT | O_RDWR | O_EXCL, 0600);
-	mch_remove(tempname);
-	vim_free(tempname);
-    }
-    return fd;
-}
