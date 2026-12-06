@@ -236,7 +236,7 @@ static void bore_resolve_match_location(int file_index, const char* p, u32 files
 struct search_context_t
 {
     bore_t* b;
-    LONG* remaining_file_count;
+    volatile LONG* remaining_file_count;
     bore_alloc_t filedata;
     bore_alloc_t filedata_lowercase;
     const exact_string_search_t* string_search;
@@ -448,7 +448,13 @@ static DWORD WINAPI search_worker(struct search_context_t* search_context)
     return 0;
 }
 
-int bore_dofind(bore_t* b, int thread_count, int* truncated_, bore_match_t* match, int match_size, bore_search_t* search)
+// one search thread of bore_parallel_for()
+static void search_run(void* ctx, int i)
+{
+    search_worker(&((search_context_t*)ctx)[i]);
+}
+
+int bore_dofind(bore_t* b, int thread_count, int* truncated_, bore_match_t* match, int match_size, bore_search_t* search, volatile LONG* remaining)
 {
 #ifdef BORE_CVPROFILE
     if (!g_cv_initialized)
@@ -460,7 +466,8 @@ int bore_dofind(bore_t* b, int thread_count, int* truncated_, bore_match_t* matc
     }
 #endif
 
-    LONG file_count = b->file_count;
+    // "remaining" starts at the file count and counts down the files to
+    // search, for progress and to cancel (set it to zero)
     *truncated_ = 0;
 
     /* Wildcard support: if pattern contains *, find the longest fragment
@@ -504,13 +511,12 @@ int bore_dofind(bore_t* b, int thread_count, int* truncated_, bore_match_t* matc
         thread_count = 32;
     }
 
-    HANDLE threads[32] = {0};
     search_context_t search_contexts[32] = {0};
     LONG match_count = 0;
     for (int i = 0; i < thread_count; ++i)
     {
         search_contexts[i].b = b;
-        search_contexts[i].remaining_file_count = &file_count;
+        search_contexts[i].remaining_file_count = remaining;
         bore_prealloc(&search_contexts[i].filedata, 100000);
         bore_prealloc(&search_contexts[i].filedata_lowercase, 100000);
         search_contexts[i].string_search = &string_search;
@@ -523,12 +529,7 @@ int bore_dofind(bore_t* b, int thread_count, int* truncated_, bore_match_t* matc
         search_contexts[i].search_str_len = search_len;
     }
 
-    for (int i = 0; i < thread_count - 1; ++i)
-        threads[i] = CreateThread(0, 0, (LPTHREAD_START_ROUTINE)search_worker, &search_contexts[i], 0, 0);
-
-    search_worker(&search_contexts[thread_count - 1]);
-
-    WaitForMultipleObjects(thread_count - 1, threads, TRUE, INFINITE);
+    bore_parallel_for(thread_count, thread_count, search_run, search_contexts);
 
     for (int i = 0; i < thread_count; ++i)
     {

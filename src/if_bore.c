@@ -49,6 +49,9 @@ typedef struct bore_visited_entry_t {
 
 static bore_visited_entry_t* bore_visited_table[BORE_VISITED_BUCKETS];
 static bore_visited_entry_t* bore_visited_alloc_list;
+/* Locks the table, project files are loaded by several threads */
+static CRITICAL_SECTION bore_visited_lock;
+static int bore_visited_lock_init = 0;
 
 static void bore_visited_reset(void)
 {
@@ -57,10 +60,15 @@ static void bore_visited_reset(void)
     for (e = bore_visited_alloc_list; e; e = next)
     {
         next = e->next_alloc;
-        vim_free(e);
+        free(e);
     }
     memset(bore_visited_table, 0, sizeof(bore_visited_table));
     bore_visited_alloc_list = NULL;
+    if (!bore_visited_lock_init)
+    {
+        InitializeCriticalSection(&bore_visited_lock);
+        bore_visited_lock_init = 1;
+    }
 }
 
 /* Returns 1 if already visited, 0 if newly inserted */
@@ -75,15 +83,23 @@ static int bore_visit_and_insert(const WCHAR* wdir, int wdir_len, const char* pa
     h ^= (u32)(uintptr_t)pattern;
     bucket = h & (BORE_VISITED_BUCKETS - 1);
 
+    EnterCriticalSection(&bore_visited_lock);
+
     for (e = bore_visited_table[bucket]; e; e = e->next)
         if (e->hash == h && e->wdir_len == wdir_len && e->pattern == pattern &&
             0 == memcmp(e->wdir, wdir, wdir_len * sizeof(WCHAR)))
+        {
+            LeaveCriticalSection(&bore_visited_lock);
             return 1;
+        }
 
     alloc_size = (int)(offsetof(bore_visited_entry_t, wdir) + (wdir_len + 1) * sizeof(WCHAR));
-    e = (bore_visited_entry_t*)alloc(alloc_size);
+    e = (bore_visited_entry_t*)malloc(alloc_size);
     if (!e)
+    {
+        LeaveCriticalSection(&bore_visited_lock);
         return 1;
+    }
     e->hash = h;
     e->wdir_len = wdir_len;
     e->pattern = pattern;
@@ -93,18 +109,21 @@ static int bore_visit_and_insert(const WCHAR* wdir, int wdir_len, const char* pa
     bore_visited_table[bucket] = e;
     e->next_alloc = bore_visited_alloc_list;
     bore_visited_alloc_list = e;
+    LeaveCriticalSection(&bore_visited_lock);
     return 0;
 }
 
 static int bore_canonicalize (const char* src, char* dst, DWORD* attr);
+static void bore_find_cancel(void);
 static u32 bore_string_hash(const char* s);
 static u32 bore_string_hash_n(const char* s, int n);
 static int bore_is_excluded_file(const char* path);
 static int bore_is_excluded_file_n(const char* path, int len);
 
+// malloc() and free(), not alloc(): also used by the search threads
 void bore_prealloc(bore_alloc_t* p, size_t size)
 {
-    p->base = (u8*)lalloc(size + BORE_CACHELINE, TRUE);
+    p->base = (u8*)malloc(size + BORE_CACHELINE);
     p->offset = BORE_CACHELINE - ((size_t)(p->base) & (BORE_CACHELINE - 1));
     p->base += p->offset;
     assert(((size_t)(p->base) & (BORE_CACHELINE - 1)) == 0);
@@ -126,12 +145,12 @@ void* bore_alloc(bore_alloc_t* p, size_t size)
         u8* basenew;
         if (newsize > newcapacity)
             newcapacity = newsize * 2;
-        basenew = lalloc(newcapacity + BORE_CACHELINE, TRUE);
+        basenew = (u8*)malloc(newcapacity + BORE_CACHELINE);
         offsetnew = BORE_CACHELINE - ((size_t)basenew & (BORE_CACHELINE - 1));
         basenew += offsetnew;
         assert(((size_t)basenew & (BORE_CACHELINE - 1)) == 0);
         memcpy(basenew, p->base, currentsize);
-        vim_free(p->base - p->offset);
+        free(p->base - p->offset);
         p->cursor = basenew + currentsize;
         p->base = basenew;
         p->offset = offsetnew;
@@ -150,7 +169,7 @@ void bore_alloc_trim(bore_alloc_t* p, size_t size)
 void bore_alloc_free(bore_alloc_t* p)
 {
     if (p->base)
-        vim_free(p->base - p->offset);
+        free(p->base - p->offset);
 }
 
 static bore_t* g_bore = 0;
@@ -404,11 +423,239 @@ static int bore_is_excluded_dir(const WCHAR* name)
 }
 
 /*
+ * The number of processors, for sizing thread pools.
+ */
+int bore_cpu_count(void)
+{
+    static int count = 0;
+
+    if (count == 0)
+    {
+        SYSTEM_INFO si;
+
+        GetSystemInfo(&si);
+        count = MAX((int)si.dwNumberOfProcessors, 1);
+    }
+    return count;
+}
+
+typedef struct bore_parallel_T
+{
+    bore_parallel_fn fn;
+    void* ctx;
+    LONG count;
+    volatile LONG next;
+} bore_parallel_T;
+
+static DWORD WINAPI bore_parallel_worker(LPVOID arg)
+{
+    bore_parallel_T* p = (bore_parallel_T*)arg;
+
+    for (;;)
+    {
+        LONG i = InterlockedIncrement(&p->next) - 1;
+        if (i >= p->count)
+            break;
+        p->fn(p->ctx, (int)i);
+    }
+    return 0;
+}
+
+/*
+ * Call fn(ctx, i) for i = 0 .. count - 1 with up to "max_threads" threads,
+ * the calling thread included.  When a thread cannot be created the others
+ * do its items.
+ */
+void bore_parallel_for(int count, int max_threads, bore_parallel_fn fn, void* ctx)
+{
+    HANDLE threads[BORE_PARALLEL_MAX_THREADS];
+    bore_parallel_T p;
+    int extra = MIN(MIN(max_threads, count), BORE_PARALLEL_MAX_THREADS) - 1;
+    int thread_count = 0;
+    int i;
+
+    p.fn = fn;
+    p.ctx = ctx;
+    p.count = count;
+    p.next = 0;
+    for (i = 0; i < extra; ++i)
+    {
+        threads[thread_count] = CreateThread(NULL, 0, bore_parallel_worker, &p, 0, NULL);
+        if (threads[thread_count] != NULL)
+            ++thread_count;
+    }
+    bore_parallel_worker(&p);
+    if (thread_count > 0)
+        WaitForMultipleObjects(thread_count, threads, TRUE, INFINITE);
+    for (i = 0; i < thread_count; ++i)
+        CloseHandle(threads[i]);
+}
+
+/*
+ * Map file "fname" for reading.  Others may still open it for writing, but
+ * it cannot be replaced or deleted while it is mapped.  An empty file gives
+ * OK with "data" NULL.  Thread safe.
+ */
+int bore_mapfile_open(bore_mapfile_T* m, const char* fname)
+{
+    WCHAR wname[BORE_MAX_PATH];
+    LARGE_INTEGER size;
+
+    memset(m, 0, sizeof(*m));
+    m->hfile = INVALID_HANDLE_VALUE;
+    if (MultiByteToWideChar(CP_UTF8, 0, fname, -1, wname, BORE_MAX_PATH) <= 0)
+        return FAIL;
+    m->hfile = CreateFileW(wname, GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (m->hfile == INVALID_HANDLE_VALUE || !GetFileSizeEx(m->hfile, &size))
+    {
+        bore_mapfile_close(m);
+        return FAIL;
+    }
+    if (size.QuadPart == 0)
+        return OK;
+    m->hmap = CreateFileMappingW(m->hfile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (m->hmap != NULL)
+        m->data = (const char*)MapViewOfFile(m->hmap, FILE_MAP_READ, 0, 0, 0);
+    if (m->data == NULL)
+    {
+        bore_mapfile_close(m);
+        return FAIL;
+    }
+    m->len = (size_t)size.QuadPart;
+    return OK;
+}
+
+void bore_mapfile_close(bore_mapfile_T* m)
+{
+    if (m->data != NULL)
+        UnmapViewOfFile(m->data);
+    if (m->hmap != NULL)
+        CloseHandle(m->hmap);
+    if (m->hfile != INVALID_HANDLE_VALUE && m->hfile != NULL)
+        CloseHandle(m->hfile);
+    memset(m, 0, sizeof(*m));
+    m->hfile = INVALID_HANDLE_VALUE;
+}
+
+/*
  * Expand wildcard pattern under 'wdir' using FindFirstFileExW.
  * Works in wide chars; 'wdir' is mutable with trailing backslash.
  * Supports **, * globs, and literal path segments.
  */
-static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
+/*
+ * Paths found by a thread loading project files, NUL separated.  Uses
+ * malloc(), it is filled by worker threads.
+ */
+typedef struct bore_sink_t
+{
+    char* buf;
+    size_t len;
+    size_t cap;
+    int count;
+} bore_sink_t;
+
+// Make room for "extra" more bytes in "s", FALSE when out of memory.
+static int bore_sink_reserve(bore_sink_t* s, size_t extra)
+{
+    if (s->len + extra > s->cap)
+    {
+        size_t cap = MAX(s->cap * 2, s->len + extra + 64 * 1024);
+        char* buf = (char*)realloc(s->buf, cap);
+        if (!buf)
+            return FALSE;
+        s->buf = buf;
+        s->cap = cap;
+    }
+    return TRUE;
+}
+
+static void bore_sink_add(bore_sink_t* s, const char* path, size_t len)
+{
+    if (!bore_sink_reserve(s, len + 1))
+        return;
+    memcpy(s->buf + s->len, path, len);
+    s->buf[s->len + len] = 0;
+    s->len += len + 1;
+    ++s->count;
+}
+
+// Append all the paths of "from" to "s".
+static void bore_sink_append(bore_sink_t* s, const bore_sink_t* from)
+{
+    if (from->len == 0 || !bore_sink_reserve(s, from->len))
+        return;
+    memcpy(s->buf + s->len, from->buf, from->len);
+    s->len += from->len;
+    s->count += from->count;
+}
+
+static void bore_expand_wildcard_files_r(bore_sink_t* sink,
+    WCHAR* wdir, int wdir_len, const char* pattern, int depth);
+
+/*
+ * Scanning the subdirectories of a ** near the top in threads, e.g. for
+ * "Plugins/**\/Build/Scripts/Gauntlet/**\/*.cs" which walks a big tree.
+ */
+#define BORE_GLOB_PARALLEL_DEPTH 1
+#define BORE_GLOB_MAX_THREADS 16
+
+/* the number of extra threads scanning subdirectories, for all scans */
+static volatile LONG bore_glob_threads = 0;
+
+typedef struct bore_globtask_t
+{
+    WCHAR wdir[BORE_MAX_PATH];
+    int wdir_len;
+    const char* pattern;
+    int depth;
+    bore_sink_t sink;
+} bore_globtask_t;
+
+typedef struct bore_globpool_t
+{
+    bore_globtask_t* tasks;
+    int count;
+} bore_globpool_t;
+
+static void bore_globtask_run(void* ctx, int i)
+{
+    bore_globtask_t* t = &((bore_globpool_t*)ctx)->tasks[i];
+
+    bore_expand_wildcard_files_r(&t->sink, t->wdir, t->wdir_len, t->pattern, t->depth);
+}
+
+/*
+ * Run the tasks of "pool" with extra threads when available, and add the
+ * results to "sink" in the order of the tasks.
+ */
+static void bore_globpool_run(bore_globpool_t* pool, bore_sink_t* sink)
+{
+    int extra = 0;
+    int i;
+
+    // the extra threads are shared by all the scans, they may be nested
+    while (extra < pool->count - 1)
+    {
+        if (InterlockedIncrement(&bore_glob_threads) > BORE_GLOB_MAX_THREADS)
+        {
+            InterlockedDecrement(&bore_glob_threads);
+            break;
+        }
+        ++extra;
+    }
+    bore_parallel_for(pool->count, extra + 1, bore_globtask_run, pool);
+    InterlockedExchangeAdd(&bore_glob_threads, -extra);
+
+    for (i = 0; i < pool->count; ++i)
+    {
+        bore_sink_append(sink, &pool->tasks[i].sink);
+        free(pool->tasks[i].sink.buf);
+    }
+}
+
+static void bore_expand_wildcard_files_r(bore_sink_t* sink,
     WCHAR* wdir, int wdir_len, const char* pattern, int depth)
 {
     WCHAR wpath[BORE_MAX_PATH];
@@ -468,7 +715,7 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
                 memcpy(wdir + wdir_len, fd.cFileName, name_len * sizeof(WCHAR));
                 wdir[wdir_len + name_len] = L'\\';
                 wdir[wdir_len + name_len + 1] = 0;
-                bore_expand_wildcard_files_r(b, proj_index, wdir, wdir_len + name_len + 1, pattern, depth + 1);
+                bore_expand_wildcard_files_r(sink, wdir, wdir_len + name_len + 1, pattern, depth + 1);
             }
             else if (ext_pattern && dir_utf8_len > 0)
             {
@@ -479,10 +726,7 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
                         fullpath_utf8 + dir_utf8_len, BORE_MAX_PATH - dir_utf8_len, 0, 0);
                     if (name_len > 0 && !bore_is_excluded_file(fullpath_utf8))
                     {
-                        bore_file_t* f = (bore_file_t*)bore_alloc(&b->file_alloc, sizeof(bore_file_t));
-                        f->file = bore_strndup(b, fullpath_utf8, dir_utf8_len + name_len - 1);
-                        f->proj_index = proj_index;
-                        ++b->file_count;
+                        bore_sink_add(sink, fullpath_utf8, dir_utf8_len + name_len - 1);
                     }
                 }
             }
@@ -494,8 +738,11 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
     else if (is_globstar)
     {
         /* General ** — match rest at current level, then recurse into subdirs */
+        bore_globpool_t pool;
+        int cap = 0;
+
         if (rest)
-            bore_expand_wildcard_files_r(b, proj_index, wdir, wdir_len, rest, depth);
+            bore_expand_wildcard_files_r(sink, wdir, wdir_len, rest, depth);
 
         memcpy(wpath, wdir, wdir_len * sizeof(WCHAR));
         memcpy(wpath + wdir_len, L"*", 2 * sizeof(WCHAR));
@@ -503,6 +750,7 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
             FindExSearchLimitToDirectories, NULL, FIND_FIRST_EX_LARGE_FETCH);
         if (hFind == INVALID_HANDLE_VALUE)
             return;
+        memset(&pool, 0, sizeof(pool));
         do
         {
             int name_len;
@@ -515,14 +763,41 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
             name_len = (int)wcslen(fd.cFileName);
             if (wdir_len + name_len + 1 >= BORE_MAX_PATH)
                 continue;
+            if (depth <= BORE_GLOB_PARALLEL_DEPTH)
+            {
+                /* near the top: collect the subdirs to scan them in threads */
+                bore_globtask_t* t;
+                if (pool.count >= cap)
+                {
+                    int new_cap = cap == 0 ? 64 : cap * 2;
+                    bore_globtask_t* nt = (bore_globtask_t*)realloc(pool.tasks, sizeof(bore_globtask_t) * new_cap);
+                    if (!nt)
+                        continue;
+                    pool.tasks = nt;
+                    cap = new_cap;
+                }
+                t = &pool.tasks[pool.count++];
+                memset(t, 0, sizeof(*t));
+                memcpy(t->wdir, wdir, wdir_len * sizeof(WCHAR));
+                memcpy(t->wdir + wdir_len, fd.cFileName, name_len * sizeof(WCHAR));
+                t->wdir[wdir_len + name_len] = L'\\';
+                t->wdir[wdir_len + name_len + 1] = 0;
+                t->wdir_len = wdir_len + name_len + 1;
+                t->pattern = pattern;
+                t->depth = depth + 1;
+                continue;
+            }
             memcpy(wdir + wdir_len, fd.cFileName, name_len * sizeof(WCHAR));
             wdir[wdir_len + name_len] = L'\\';
             wdir[wdir_len + name_len + 1] = 0;
-            bore_expand_wildcard_files_r(b, proj_index, wdir, wdir_len + name_len + 1, pattern, depth + 1);
+            bore_expand_wildcard_files_r(sink, wdir, wdir_len + name_len + 1, pattern, depth + 1);
         }
         while (FindNextFileW(hFind, &fd));
         wdir[wdir_len] = 0;
         FindClose(hFind);
+        if (pool.count > 0)
+            bore_globpool_run(&pool, sink);
+        free(pool.tasks);
     }
     else if (rest)
     {
@@ -550,7 +825,7 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
             memcpy(wdir + wdir_len, fd.cFileName, name_len * sizeof(WCHAR));
             wdir[wdir_len + name_len] = L'\\';
             wdir[wdir_len + name_len + 1] = 0;
-            bore_expand_wildcard_files_r(b, proj_index, wdir, wdir_len + name_len + 1, rest, depth + 1);
+            bore_expand_wildcard_files_r(sink, wdir, wdir_len + name_len + 1, rest, depth + 1);
         }
         while (FindNextFileW(hFind, &fd));
         wdir[wdir_len] = 0;
@@ -582,10 +857,7 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
                 fullpath_utf8 + dir_utf8_len, BORE_MAX_PATH - dir_utf8_len, 0, 0);
             if (name_len > 0 && !bore_is_excluded_file(fullpath_utf8))
             {
-                bore_file_t* f = (bore_file_t*)bore_alloc(&b->file_alloc, sizeof(bore_file_t));
-                f->file = bore_strndup(b, fullpath_utf8, dir_utf8_len + name_len - 1);
-                f->proj_index = proj_index;
-                ++b->file_count;
+                bore_sink_add(sink, fullpath_utf8, dir_utf8_len + name_len - 1);
             }
         }
         while (FindNextFileW(hFind, &fd));
@@ -593,29 +865,53 @@ static void bore_expand_wildcard_files_r(bore_t* b, int proj_index,
     }
 }
 
-static void bore_load_vcxproj_files(bore_t* b, int proj_index, const char* path)
+/*
+ * A part of a project file to load, see bore_extract_files_from_projects().
+ */
+typedef struct bore_projpart_t
 {
-    FILE* f;
+    int proj_index;
+    const char* path;       // the project file
+    const char* data;       // its contents
+    size_t begin;           // the part, from the start of a line
+    size_t end;
+    int glob_cs;            // expand **\*.cs in the project directory
+    bore_sink_t sink;       // the files found
+} bore_projpart_t;
+
+/*
+ * Find the files in a part of a project file.  Runs in a worker thread.
+ */
+static void bore_load_project_part(bore_projpart_t* part)
+{
     char buf[BORE_MAX_PATH];
     char filename_buf[BORE_MAX_PATH];
     char* filename_part;
-    char* ext_part;
     int path_len;
     int skipFile = 0;
-    BOOL is_csproj;
+    const char* p = part->data + part->begin;
+    const char* end = part->data + part->end;
+    bore_sink_t* sink = &part->sink;
 
-    f = fopen(path, "rb");
-    if (!f)
+    vim_strncpy((char_u*)filename_buf, (char_u*)part->path, BORE_MAX_PATH - 1);
+    filename_part = (char*)vim_strrchr((char_u*)filename_buf, '\\');
+    if (!filename_part)
         return;
+    ++filename_part;
+    path_len = (int)(filename_part - filename_buf);
 
-    strcpy(filename_buf, path);
-    filename_part = (char*)vim_strrchr((char_u*)filename_buf, '\\') + 1;
-    path_len = filename_part - filename_buf;
-    ext_part = (char*)vim_strrchr((char_u*)filename_buf, '.');
-    is_csproj = ext_part > filename_part && 0 == STRNCMP((char*)ext_part, ".csproj", 7);
-
-    while (0 == vim_fgets((char_u*)buf, sizeof(buf), f))
+    while (p < end)
     {
+        const char* eol = (const char*)memchr(p, '\n', end - p);
+        size_t n;
+
+        if (!eol)
+            eol = end;
+        n = MIN((size_t)(eol - p), sizeof(buf) - 1);
+        memcpy(buf, p, n);
+        buf[n] = 0;
+        p = eol + 1;
+
         filename_part = strstr(buf, "Include=\"");
         if (filename_part)
         {
@@ -662,10 +958,7 @@ static void bore_load_vcxproj_files(bore_t* b, int proj_index, const char* path)
                         if (FAIL != bore_canonicalize(fn, buf, pattr)
                             && (!pattr || !(FILE_ATTRIBUTE_DIRECTORY & attr)))
                         {
-                            bore_file_t* files = (bore_file_t*)bore_alloc(&b->file_alloc, sizeof(bore_file_t));
-                            files->file = bore_strndup(b, buf, strlen(buf));
-                            files->proj_index = proj_index;
-                            ++b->file_count;
+                            bore_sink_add(sink, buf, strlen(buf));
                         }
                     }
                     continue;
@@ -687,14 +980,12 @@ static void bore_load_vcxproj_files(bore_t* b, int proj_index, const char* path)
                 if (wdir[wdir_len - 1] != L'\\')
                     wdir[wdir_len++] = L'\\';
                 wdir[wdir_len] = 0;
-                bore_expand_wildcard_files_r(b, proj_index, wdir, wdir_len, last_sep, 0);
+                bore_expand_wildcard_files_r(sink, wdir, wdir_len, last_sep, 0);
             }
         }
     }
 
-    fclose(f);
-
-    if (is_csproj)
+    if (part->glob_cs)
     {
         WCHAR wdir[BORE_MAX_PATH];
         WCHAR wtmp[BORE_MAX_PATH];
@@ -707,9 +998,143 @@ static void bore_load_vcxproj_files(bore_t* b, int proj_index, const char* path)
             if (wdir[wdir_len - 1] != L'\\')
                 wdir[wdir_len++] = L'\\';
             wdir[wdir_len] = 0;
-            bore_expand_wildcard_files_r(b, proj_index, wdir, wdir_len, "**\\*.cs", 0);
+            bore_expand_wildcard_files_r(sink, wdir, wdir_len, "**\\*.cs", 0);
         }
     }
+}
+
+/* Project files are split in parts of this size, for the threads */
+#define BORE_PROJ_PART_SIZE (512 * 1024)
+#define BORE_PROJ_MAX_THREADS 16
+
+typedef struct bore_projload_t
+{
+    bore_projpart_t* parts;
+    int count;
+} bore_projload_t;
+
+static void bore_load_project_run(void* ctx, int i)
+{
+    bore_load_project_part(&((bore_projload_t*)ctx)->parts[i]);
+}
+
+/*
+ * Read the project files and find their files with a pool of threads.  Big
+ * project files (UE5.vcxproj is 25 MB) are split in parts.  The results are
+ * added in the order of the projects and the parts.
+ */
+static int bore_extract_files_from_projects(bore_t* b)
+{
+    bore_proj_t* proj = (bore_proj_t*)b->proj_alloc.base;
+    char** datas;
+    bore_projload_t load;
+    int cap = 0;
+    int i;
+
+    memset(&load, 0, sizeof(load));
+    datas = (char**)calloc(b->proj_count + 1, sizeof(char*));
+    if (!datas)
+        return FAIL;
+
+    bore_visited_reset();
+
+    for (i = 0; i < b->proj_count; ++i)
+    {
+        const char* path;
+        const char* name;
+        const char* ext;
+        FILE* f;
+        long size;
+        size_t pos = 0;
+        int is_csproj;
+
+        if (!proj[i].project_file_path)
+            continue;
+        path = bore_str(b, proj[i].project_file_path);
+        name = (const char*)vim_strrchr((char_u*)path, '\\');
+        if (!name)
+            continue;
+        ext = (const char*)vim_strrchr((char_u*)name, '.');
+        is_csproj = ext && 0 == STRNCMP(ext, ".csproj", 7);
+
+        f = fopen(path, "rb");
+        if (!f)
+            continue;
+        if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0
+                || fseek(f, 0, SEEK_SET) != 0
+                || !(datas[i] = (char*)malloc(size + 1)))
+        {
+            fclose(f);
+            continue;
+        }
+        size = (long)fread(datas[i], 1, size, f);
+        fclose(f);
+        datas[i][size] = 0;
+
+        // split at line breaks, at least one part for the **\*.cs glob
+        do
+        {
+            size_t end = MIN(pos + BORE_PROJ_PART_SIZE, (size_t)size);
+            bore_projpart_t* part;
+
+            if (end < (size_t)size)
+            {
+                const char* nl = (const char*)memchr(datas[i] + end, '\n', size - end);
+                end = nl ? (size_t)(nl - datas[i]) + 1 : (size_t)size;
+            }
+            if (load.count >= cap)
+            {
+                int new_cap = cap == 0 ? 256 : cap * 2;
+                bore_projpart_t* np = (bore_projpart_t*)realloc(load.parts, sizeof(bore_projpart_t) * new_cap);
+                if (!np)
+                    goto theend;
+                load.parts = np;
+                cap = new_cap;
+            }
+            part = &load.parts[load.count++];
+            memset(part, 0, sizeof(*part));
+            part->proj_index = i;
+            part->path = path;
+            part->data = datas[i];
+            part->begin = pos;
+            part->end = end;
+            pos = end;
+            part->glob_cs = is_csproj && pos >= (size_t)size;
+        }
+        while (pos < (size_t)size);
+    }
+
+    bore_parallel_for(load.count, MIN(bore_cpu_count(), BORE_PROJ_MAX_THREADS),
+            bore_load_project_run, &load);
+
+    for (i = 0; i < load.count; ++i)
+    {
+        bore_projpart_t* part = &load.parts[i];
+        const char* s = part->sink.buf;
+        int k;
+
+        for (k = 0; k < part->sink.count; ++k)
+        {
+            size_t len = strlen(s);
+            bore_file_t* files = (bore_file_t*)bore_alloc(&b->file_alloc, sizeof(bore_file_t));
+            files->file = bore_strndup(b, s, len);
+            files->proj_index = part->proj_index;
+            ++b->file_count;
+            s += len + 1;
+        }
+    }
+
+theend:
+    for (i = 0; i < load.count; ++i)
+        free(load.parts[i].sink.buf);
+    free(load.parts);
+    for (i = 0; i < b->proj_count; ++i)
+        free(datas[i]);
+    free(datas);
+
+    bore_visited_reset();
+
+    return OK;
 }
 
 typedef struct bore_guid_map_t
@@ -1033,26 +1458,6 @@ done:
     return OK;
 }
 
-static int bore_extract_files_from_projects(bore_t* b)
-{
-    bore_proj_t* proj = (bore_proj_t*)b->proj_alloc.base;
-    int i;
-
-    bore_visited_reset();
-
-    for (i = 0; i < b->proj_count; ++i)
-    {
-        if (proj[i].project_file_path)
-        {
-            bore_load_vcxproj_files(b, i, bore_str(b, proj[i].project_file_path));
-        }
-    }
-
-    bore_visited_reset();
-
-    return OK;
-}
-
 static int bore_find_filename(void* ctx, const void* vx, const void* vy)
 {
     bore_t* b = (bore_t*)ctx;
@@ -1076,34 +1481,6 @@ static int bore_sort_files(void* ctx, const void* vx, const void* vy)
     const bore_file_t* y = (bore_file_t*)vy;
     const char* fn = bore_str(b, x->file);
     return bore_find_filename(b, fn, y);
-}
-
-static int bore_sort_filenames(const void* ctx, const void* vx, const void* vy)
-{
-    char x_path[BORE_MAX_PATH];
-    char y_path[BORE_MAX_PATH];
-    const char* cur_path = (const char*)ctx;
-    const char* x = *(const char**)vx;
-    const char* y = *(const char**)vy;
-    bore_canonicalize(x, x_path, 0);
-    bore_canonicalize(y, y_path, 0);
-    const int x_score = bore_str_match_score(cur_path, x_path);
-    const int y_score = bore_str_match_score(cur_path, y_path);
-    const int diff = y_score - x_score;
-    if (diff)
-	return diff;
-    return STRICMP(x_path + x_score, y_path + y_score);
-}
-
-void bore_sortfilenames(char_u** files, int count, char_u* current)
-{
-    char current_path[BORE_MAX_PATH];
-    if (FAIL == bore_canonicalize(current, current_path, 0))
-        return;
-    BORE_VIMPROFILE_INIT;
-    BORE_VIMPROFILE_START;
-    qsort_s(&files[0], count, sizeof(char_u*), bore_sort_filenames, current_path);
-    BORE_VIMPROFILE_STOP("bore_sortfilenames");
 }
 
 typedef struct bore_match_sort_t
@@ -1359,9 +1736,7 @@ static int bore_write_filelist_to_file(bore_t* b)
 
 static void bore_load_ini(bore_ini_t* ini)
 {
-    SYSTEM_INFO sys_info;
-    GetSystemInfo(&sys_info);
-    ini->cpu_cores = (int)sys_info.dwNumberOfProcessors;
+    ini->cpu_cores = bore_cpu_count();
     ini->borebuf_height = 30;
 }
 
@@ -1632,6 +2007,7 @@ static void bore_load_sln(const char* path)
 
     bore_set_proj(b, -1);
 
+    bore_find_cancel();  // a search may still use the old solution
     bore_free(g_bore);
     g_bore = b;
     return;
@@ -1743,77 +2119,175 @@ static void bore_save_match_to_file(bore_t* b, FILE* cf, const bore_match_t* mat
     }
 }
 
-static int bore_find(bore_t* b, const char* arg, bore_search_t* search)
+/*
+ * :borefind runs in the background: a thread does the search and a timer
+ * calls bore_findpoll() to show the progress and, when the search is done,
+ * to fill the quickfix list.  Only one search runs at a time.
+ */
+typedef struct bore_findjob_t
 {
-    int found = 0;
-    int display_count = 0;
-    char_u *tmp = vim_tempname('f', TRUE);
-    FILE* cf = 0;
-    bore_match_t* match = 0;
-    int truncated = 0;
+    bore_t* b;                  // the solution searched
+    char* arg;                  // the arguments, for messages
+    char* parsed;               // copy of "arg" changed by the parser,
+                                // "search.what" points into it
+    bore_search_t search;
+    bore_match_t* match;
+    int thread_count;
+    int found;
+    int truncated;
+    volatile LONG remaining;    // files left to search, zero to cancel
+    volatile LONG done;
+    HANDLE thread;
+    DWORD start;
+    timer_T* timer;
+    long timer_id;
+    DWORD last_progress;
+} bore_findjob_t;
 
-    match = (bore_match_t*)alloc(search->match_count * sizeof(bore_match_t));
+static bore_findjob_t* g_findjob = NULL;
 
-    int threadCount = 8;
-    const char_u* threadCountStr = get_var_value((char_u *)"g:bore_search_thread_count");
-    if (threadCountStr)
-    {
-        threadCount = atoi(threadCountStr);
-    }
+static DWORD WINAPI bore_findjob_thread(LPVOID param)
+{
+    bore_findjob_t* job = (bore_findjob_t*)param;
 
-    BORE_VIMPROFILE_INIT;
-    BORE_VIMPROFILE_START;
-
-    found = bore_dofind(b, threadCount, &truncated, match, search->match_count, search);
-    if (0 == found)
-        goto fail;
-
-    if (found <= BORE_MAX_QUICKFIX_ITEMS)
-    {
-        display_count = found;
-    }
-    else
-    {
-        display_count = BORE_MAX_QUICKFIX_ITEMS;
-        truncated = 1;
-    }
-
-    BORE_VIMPROFILE_STOP("bore_dofind");
-
-    if (search->options & BS_SORTRESULT)
-    {
-        BORE_VIMPROFILE_START;
-        bore_file_t* files = (bore_file_t*)b->file_alloc.base;
-        bore_match_sort_t match_sort_context;
-        match_sort_context.b = b;
-        match_sort_context.cur_file = bore_str(b, files[search->file_index].file);
-        qsort_s(match, found, sizeof(bore_match_t), bore_sort_matches, &match_sort_context);
-        BORE_VIMPROFILE_STOP("bore_sort_search_result");
-    }
-
-    BORE_VIMPROFILE_START;
-
-    cf = mch_fopen((char *)tmp, "wb");
-    if (cf == NULL)
-    {
-        semsg(_(e_cant_open_file_str), tmp);
-        goto fail;
-    }
-    bore_save_match_to_file(b, cf, match, display_count);
-
-    fclose(cf);
-
-    bore_display_search_result(b, arg, tmp, truncated ? -found : found);
-    mch_remove(tmp);
-
-    BORE_VIMPROFILE_STOP("bore_display_search_result");
-
-fail:
-    vim_free(tmp);
-    vim_free(match);
-    if (cf) fclose(cf);
-    return truncated ? -found : found;
+    job->found = bore_dofind(job->b, job->thread_count, &job->truncated,
+            job->match, job->search.match_count, &job->search, &job->remaining);
+    InterlockedExchange(&job->done, 1);
+    return 0;
 }
+
+static void bore_findjob_free(bore_findjob_t* job)
+{
+    if (job->timer && timer_valid(job->timer) && job->timer->tr_id == job->timer_id)
+        stop_timer(job->timer);
+    if (job->thread)
+        CloseHandle(job->thread);
+    vim_free(job->match);
+    vim_free(job->arg);
+    vim_free(job->parsed);
+    vim_free(job);
+}
+
+/*
+ * Stop a running search and wait for its threads, e.g. before the solution
+ * is freed.
+ */
+static void bore_find_cancel(void)
+{
+    bore_findjob_t* job = g_findjob;
+
+    if (!job)
+        return;
+    g_findjob = NULL;
+    InterlockedExchange(&job->remaining, 0);
+    WaitForSingleObject(job->thread, INFINITE);
+    bore_findjob_free(job);
+}
+
+/*
+ * Show the result of a finished search in the quickfix list.
+ */
+static void bore_find_finish(bore_findjob_t* job)
+{
+    bore_t* b = job->b;
+    bore_search_t* search = &job->search;
+    int found = job->found;
+    int truncated = job->truncated;
+    int display_count;
+    char_u* tmp = NULL;
+    FILE* cf;
+    DWORD elapsed = GetTickCount() - job->start;
+
+    if (found > 0)
+    {
+        if (found <= BORE_MAX_QUICKFIX_ITEMS)
+            display_count = found;
+        else
+        {
+            display_count = BORE_MAX_QUICKFIX_ITEMS;
+            truncated = 1;
+        }
+
+        if (search->options & BS_SORTRESULT)
+        {
+            bore_file_t* files = (bore_file_t*)b->file_alloc.base;
+            bore_match_sort_t match_sort_context;
+            match_sort_context.b = b;
+            match_sort_context.cur_file = bore_str(b, files[search->file_index].file);
+            qsort_s(job->match, found, sizeof(bore_match_t), bore_sort_matches, &match_sort_context);
+        }
+
+        tmp = vim_tempname('f', TRUE);
+        cf = tmp ? mch_fopen((char *)tmp, "wb") : NULL;
+        if (cf == NULL)
+        {
+            semsg(_(e_cant_open_file_str), tmp ? (char*)tmp : "");
+            vim_free(tmp);
+            return;
+        }
+        bore_save_match_to_file(b, cf, job->match, display_count);
+        fclose(cf);
+        bore_display_search_result(b, job->arg, (char*)tmp, truncated ? -found : found);
+        mch_remove(tmp);
+        vim_free(tmp);
+    }
+
+    // shortened to one line: this runs from a timer, a hit-enter prompt
+    // would interrupt the user
+    vim_snprintf((char*)IObuff, IOSIZE, "%d%s matching lines; borefind %s; %u ms",
+        found, truncated ? " (truncated)" : "", job->arg, elapsed);
+    msg_trunc_attr((char*)IObuff, TRUE, found ? 0 : HL_ATTR(HLF_E));
+}
+
+#if defined(FEAT_EVAL)
+/*
+ * "bore_findpoll()" function
+ *
+ * Called by the timer of a running :borefind.  Shows the progress and, when
+ * the search is done, the result.  Returns a dict with "running", "searched"
+ * and "total" (number of files).
+ */
+void f_bore_findpoll(typval_T *argvars UNUSED, typval_T *rettv)
+{
+    bore_findjob_t* job = g_findjob;
+    LONG total;
+    LONG left;
+
+    if (rettv_dict_alloc(rettv) == FAIL)
+        return;
+    if (!job)
+    {
+        dict_add_number(rettv->vval.v_dict, "running", 0);
+        return;
+    }
+    total = job->b->file_count;
+    left = MAX(job->remaining, 0);
+    dict_add_number(rettv->vval.v_dict, "running", !job->done);
+    dict_add_number(rettv->vval.v_dict, "searched", total - left);
+    dict_add_number(rettv->vval.v_dict, "total", total);
+
+    if (job->done)
+    {
+        g_findjob = NULL;
+        WaitForSingleObject(job->thread, INFINITE);
+        bore_find_finish(job);
+        bore_findjob_free(job);
+    }
+    else if (GetTickCount() - job->last_progress >= 200)
+    {
+        // a progress message, but not while typing a command line
+        job->last_progress = GetTickCount();
+        if (!(State & MODE_CMDLINE))
+        {
+            vim_snprintf((char*)IObuff, IOSIZE, "borefind %s: %d%% of %d files",
+                job->arg, total > 0 ? (int)((total - left) * 100 / total) : 0, (int)total);
+            msg_hist_off = TRUE;
+            msg_trunc_attr((char*)IObuff, TRUE, 0);
+            msg_hist_off = FALSE;
+        }
+    }
+}
+#endif
 
 // Display filename in the borebuf.
 // Window height is at least minheight (if possible)
@@ -2288,6 +2762,87 @@ bore_file_t* bore_find_file(char* fn)
     return file;
 }
 
+#if defined(FEAT_EVAL)
+
+/*
+ * "bore_filter({pattern} [, {limit}])" function
+ *
+ * Filter the files of the loaded solution.  {pattern} is split on spaces and
+ * every part must be a substring of the path relative to the solution
+ * directory.  Matching ignores case unless {pattern} contains an upper case
+ * character.  Matches are ranked with the ones where all parts match the file
+ * name first, then where the last part matches the file name, with a bonus
+ * for a file name prefix match, and finally by path length.
+ *
+ * Returns a dict with "items" (at most {limit} relative paths, best first,
+ * default 100), "total" (the number of matches) and "root" (the solution
+ * directory, empty when no solution is loaded).
+ */
+void f_bore_filter(typval_T *argvars, typval_T *rettv)
+{
+    bore_pick_query_T q;
+    bore_pick_topk_T topk;
+    int limit = 100;
+    int total = 0;
+    int i;
+    list_T* items;
+    const bore_file_t* files;
+
+    if (rettv_dict_alloc(rettv) == FAIL)
+        return;
+    items = list_alloc();
+    if (items == NULL)
+        return;
+    if (dict_add_list(rettv->vval.v_dict, "items", items) == FAIL)
+    {
+        list_free(items);
+        return;
+    }
+
+    if (argvars[1].v_type != VAR_UNKNOWN)
+        limit = (int)tv_get_number(&argvars[1]);
+    if (limit <= 0)
+        limit = 100;
+
+    if (!g_bore)
+    {
+        dict_add_number(rettv->vval.v_dict, "total", 0);
+        dict_add_string(rettv->vval.v_dict, "root", (char_u*)"");
+        return;
+    }
+
+    bore_pick_query_init(&q, (char*)tv_get_string(&argvars[0]));
+    files = (const bore_file_t*)g_bore->file_alloc.base;
+
+    if (q.term_count == 0)
+    {
+        // no filter: the files in sorted order
+        total = g_bore->file_count;
+        for (i = 0; i < total && i < limit; ++i)
+            list_append_string(items, (char_u*)bore_rel_path(g_bore, files[i].file), -1);
+    }
+    else if (bore_pick_topk_init(&topk, limit) == OK)
+    {
+        for (i = 0; i < g_bore->file_count; ++i)
+        {
+            int score = bore_pick_match(&q, bore_rel_path(g_bore, files[i].file), TRUE);
+            if (score < 0)
+                continue;
+            bore_pick_topk_push(&topk, score, 0, i);
+            ++total;
+        }
+        bore_pick_topk_sort(&topk);
+        for (i = 0; i < topk.size; ++i)
+            list_append_string(items, (char_u*)bore_rel_path(g_bore, files[topk.heap[i].idx].file), -1);
+        bore_pick_topk_free(&topk);
+    }
+
+    dict_add_number(rettv->vval.v_dict, "total", total);
+    dict_add_string(rettv->vval.v_dict, "root", (char_u*)bore_str(g_bore, g_bore->sln_dir));
+}
+
+#endif // FEAT_EVAL
+
 void borefind_parse_options(bore_t* b, char* arg, bore_search_t* search)
 {
     // Usage: [option(s)] what
@@ -2418,33 +2973,67 @@ void borefind_parse_options(bore_t* b, char* arg, bore_search_t* search)
 
 void ex_borefind(exarg_T *eap)
 {
+    bore_findjob_t* job;
+    const char_u* thread_count_str;
+
     if (!g_bore)
     {
         emsg(_("Load a solution first with boresln"));
+        return;
     }
-    else
+
+    bore_find_cancel();
+
+    job = ALLOC_CLEAR_ONE(bore_findjob_t);
+    if (!job)
+        return;
+    job->arg = (char*)vim_strsave(eap->arg);
+    if (!job->arg)
     {
-        DWORD start = GetTickCount();
-        DWORD elapsed;
-        bore_search_t search;
-        size_t arg_size = strlen(eap->arg) + 1;
-        char* arg = lalloc(arg_size, TRUE);
-        memcpy(arg, eap->arg, arg_size);
-
-        borefind_parse_options(g_bore, arg, &search);
-        int found = bore_find(g_bore, (char*)eap->arg, &search);
-        elapsed = GetTickCount() - start;
-        vim_snprintf(IObuff, IOSIZE, "%d%s matching lines; borefind %s; %u ms",
-            found > 0 ? found : -found,
-            found < 0 ? " (truncated)" : "",
-            (char*)eap->arg, elapsed);
-        if (found)
-            msg(IObuff);
-        else
-            emsg(IObuff);
-
-        vim_free(arg);
+        vim_free(job);
+        return;
     }
+    // the parser changes the string it is given, "arg" is kept for messages
+    job->parsed = (char*)vim_strsave(eap->arg);
+    if (!job->parsed)
+    {
+        bore_findjob_free(job);
+        return;
+    }
+    borefind_parse_options(g_bore, job->parsed, &job->search);
+
+    job->b = g_bore;
+    job->match = (bore_match_t*)alloc(job->search.match_count * sizeof(bore_match_t));
+    if (!job->match)
+    {
+        bore_findjob_free(job);
+        return;
+    }
+    job->thread_count = bore_cpu_count();
+    thread_count_str = get_var_value((char_u *)"g:bore_search_thread_count");
+    if (thread_count_str)
+        job->thread_count = atoi((char*)thread_count_str);
+    job->remaining = g_bore->file_count;
+    job->start = GetTickCount();
+    job->last_progress = job->start;
+
+    job->timer = create_timer(20, -1);
+    if (!job->timer)
+    {
+        bore_findjob_free(job);
+        return;
+    }
+    job->timer_id = job->timer->tr_id;
+    job->timer->tr_callback.cb_name = vim_strsave((char_u*)"bore_findpoll");
+    job->timer->tr_callback.cb_free_name = TRUE;
+
+    job->thread = CreateThread(NULL, 0, bore_findjob_thread, job, 0, NULL);
+    if (!job->thread)
+    {
+        bore_findjob_free(job);
+        return;
+    }
+    g_findjob = job;
 }
 
 void ex_boreopen(exarg_T *eap)

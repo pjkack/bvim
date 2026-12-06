@@ -287,6 +287,7 @@ void mbyte_im_set_active(int active_arg);
 
 # ifdef FEAT_BORE
 #  include "if_bore.pro"
+#  include "if_bore_pick.pro"
 # endif
 
 # ifdef FEAT_NETBEANS_INTG

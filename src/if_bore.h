@@ -141,4 +141,60 @@ void bore_alloc_free(bore_alloc_t* p);
 
 char* bore_str(bore_t* b, u32 offset);
 
-int bore_dofind(bore_t* b, int threadCount, int* truncated, bore_match_t* match, int match_size, bore_search_t* search);
+int bore_dofind(bore_t* b, int threadCount, int* truncated, bore_match_t* match, int match_size, bore_search_t* search, volatile long* remaining);
+
+// Thread pool (if_bore.c): call fn(ctx, i) for i = 0 .. count - 1 with up to
+// "max_threads" threads, the calling thread included, and wait for all.  The
+// items are taken one by one from a shared counter, so they may take
+// different times.  "fn" runs in worker threads, it must not use Vim
+// functions that are not thread safe, e.g. alloc().
+#define BORE_PARALLEL_MAX_THREADS 64
+typedef void (*bore_parallel_fn)(void* ctx, int i);
+void bore_parallel_for(int count, int max_threads, bore_parallel_fn fn, void* ctx);
+int bore_cpu_count(void);
+
+// Read-only memory mapped file (if_bore.c).
+typedef struct bore_mapfile_T
+{
+    void* hfile;        // HANDLE, not defined for if_bore_find.cpp
+    void* hmap;
+    const char* data;   // NULL for an empty file
+    size_t len;
+} bore_mapfile_T;
+
+int bore_mapfile_open(bore_mapfile_T* m, const char* fname);
+void bore_mapfile_close(bore_mapfile_T* m);
+
+// Substring query used by the bore picker functions (if_bore_pick.c).
+#define BORE_PICK_MAX_TERMS 16
+
+typedef struct bore_pick_query_T
+{
+    char buf[BORE_MAX_PATH];
+    char* terms[BORE_PICK_MAX_TERMS];
+    int term_len[BORE_PICK_MAX_TERMS];
+    int term_count;
+    int ic;     // ignore case, unless the pattern has an upper case char
+} bore_pick_query_T;
+
+typedef struct bore_pick_match_T
+{
+    int score;  // lower is better
+    int src;    // e.g. index of the tags file
+    int idx;
+} bore_pick_match_T;
+
+// Keeps the "cap" best matches in a max-heap.
+typedef struct bore_pick_topk_T
+{
+    bore_pick_match_T* heap;
+    int size;
+    int cap;
+} bore_pick_topk_T;
+
+void bore_pick_query_init(bore_pick_query_T* q, const char* pattern);
+int bore_pick_match(const bore_pick_query_T* q, const char* s, int is_path);
+int bore_pick_topk_init(bore_pick_topk_T* k, int cap);
+void bore_pick_topk_push(bore_pick_topk_T* k, int score, int src, int idx);
+void bore_pick_topk_sort(bore_pick_topk_T* k);
+void bore_pick_topk_free(bore_pick_topk_T* k);

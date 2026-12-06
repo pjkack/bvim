@@ -215,6 +215,7 @@
     <ClCompile Include="highlight.c" />
     <ClCompile Include="if_bore.c" />
     <ClCompile Include="if_bore_find.cpp" />
+    <ClCompile Include="if_bore_pick.c" />
     <ClCompile Include="if_cscope.c" />
     <ClCompile Include="indent.c" />
     <ClCompile Include="insexpand.c" />
@@ -394,6 +395,7 @@
     <None Include="proto\help.pro" />
     <None Include="proto\highlight.pro" />
     <None Include="proto\if_bore.pro" />
+    <None Include="proto\if_bore_pick.pro" />
     <None Include="proto\if_cscope.pro" />
     <None Include="proto\if_lua.pro" />
     <None Include="proto\if_mzsch.pro" />

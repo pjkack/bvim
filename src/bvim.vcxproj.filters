@@ -177,6 +177,9 @@
     <ClCompile Include="if_bore_find.cpp">
       <Filter>bore</Filter>
     </ClCompile>
+    <ClCompile Include="if_bore_pick.c">
+      <Filter>bore</Filter>
+    </ClCompile>
     <ClCompile Include="crypt.c">
       <Filter>Source Files</Filter>
     </ClCompile>

@@ -32,7 +32,6 @@ static void f_base64_encode(typval_T *argvars, typval_T *rettv);
 static void f_base64_decode(typval_T *argvars, typval_T *rettv);
 static void f_bindtextdomain(typval_T *argvars, typval_T *rettv);
 #ifdef FEAT_BORE
-static void f_bore_ctrlpmatch(typval_T *argvars, typval_T *rettv);
 static void f_bore_statusline(typval_T *argvars, typval_T *rettv);
 #endif
 static void f_byte2line(typval_T *argvars, typval_T *rettv);
@@ -2177,12 +2176,27 @@ static const funcentry_T global_functions[] =
 			"blob, options",
 			ret_list_string,    f_blob2str},
 //#ifdef FEAT_BORE
-    {"bore_ctrlpmatch",	1, 8, FEARG_1,   arg1_buffer,
-			"items, str, limit, mmode, ispath, crfile, regex",
-			ret_list_string,    BORE_FUNC(f_bore_ctrlpmatch)},
+    {"bore_filter",	1, 2, FEARG_1,	    arg2_string_number,
+			"pattern, limit",
+			ret_dict_any,	    BORE_FUNC(f_bore_filter)},
+    {"bore_filterlist",	2, 3, FEARG_1,	    NULL,
+			"list, pattern, opts",
+			ret_dict_any,	    BORE_FUNC(f_bore_filterlist)},
+    {"bore_findpoll",	0, 1, 0,	    NULL,
+			"timer",
+			ret_dict_any,	    BORE_FUNC(f_bore_findpoll)},
+    {"bore_listfiles",	1, 2, FEARG_1,	    NULL,
+			"dir, opts",
+			ret_list_string,    BORE_FUNC(f_bore_listfiles)},
+    {"bore_mergetags",	2, 2, FEARG_1,	    NULL,
+			"files, output",
+			ret_number,	    BORE_FUNC(f_bore_mergetags)},
     {"bore_statusline",	0, 1, 0,	    arg1_buffer,
 			"flags",
 			ret_string,	    BORE_FUNC(f_bore_statusline)},
+    {"bore_tags",	2, 2, FEARG_1,	    NULL,
+			"pattern, opts",
+			ret_dict_any,	    BORE_FUNC(f_bore_tags)},
 //#endif
     {"browse",		4, 4, 0,	    arg4_browse,
 			"save, title, initdir, default",
@@ -4453,364 +4467,6 @@ f_bore_statusline(typval_T *argvars, typval_T *rettv)
 	rettv->vval.v_string = vim_strsave(ret);
     else
 	rettv->vval.v_string = NULL;
-}
-
-typedef struct bore_ctrlp_search_item_t
-{
-    char_u* str;
-    char_u* start;
-} bore_ctrlp_search_item_t;
-
-static void bore_ctrlp_mmode_filename(bore_ctrlp_search_item_t* item, int *len)
-{
-    char_u* s = strrchr(item->str, PATHSEP);
-    item->start = s ? s + 1 : item->str;
-}
-
-static void bore_ctrlp_mmode_firstnonttab(bore_ctrlp_search_item_t* item, int *len)
-{
-    char_u* first = item->str;
-    for (char_u* s = item->str; *s; ++s)
-    {
-	if (*s == '\t')
-	{
-	    first = s;
-	    break;
-	}
-    }
-    item->start = item->str;
-    *len = first - item->str;
-}
-
-static void bore_ctrlp_mmode_untillastab(bore_ctrlp_search_item_t* item, int *len)
-{
-    char_u* last = item->str;
-    for (char_u* s = item->str; *s; ++s)
-    {
-	if (*s == '\t')
-	    last = s;
-    }
-    item->start = item->str;
-    *len = last - item->str;
-}
-
-static void bore_ctrlp_mmode_fullline(bore_ctrlp_search_item_t* item, int *len)
-{
-    item->start = item->str;
-}
-
-typedef void (*bore_ctrlp_mmode_func)(bore_ctrlp_search_item_t* item, int *len);
-
-/*
- * "bore_ctrlpmatch()" function
- */
-    static void
-f_bore_ctrlpmatch(typval_T *argvars, typval_T *rettv)
-{
-    char_u strbuf[MAXPATHL];
-    char_u mmodebuf[NUMBUFLEN];
-    char_u crfilebuf[NUMBUFLEN];
-
-    rettv->vval.v_number = -1;
-
-    // :help g:ctrlp_match_func
-    list_T* list_items = NULL;	    // The full list of items to search in.
-    char_u* input_str = NULL;	    // The string entered by the user.
-    int match_limit = 1000;	    // The max height of the match window.
-    char_u* mmode = "full-line";    // full-line, filname-only, first-non-tab, until-last-tab
-    int ispath = 0;		    // Is 1 when searching in file, buffer, mru, mixed, dir
-    char_u* crfile = NULL;	    // The file in the current window.
-    int regex = 0;		    // In regex mode: 1 or 0.
-    int nosort = 0;		    // No sort: 1 or 0. Sort can be disabled by ctrlp or by plugin
-
-    if (argvars[0].v_type == VAR_LIST && argvars[0].vval.v_list != NULL)
-    {
-	list_items = argvars[0].vval.v_list; // The full list of items to search in.
-	input_str = tv_get_string_buf(&argvars[1], strbuf);
-	match_limit = tv_get_number(&argvars[2]);
-	mmode = tv_get_string_buf(&argvars[3], mmodebuf);
-	ispath = tv_get_number(&argvars[4]);
-	crfile = tv_get_string_buf(&argvars[5], crfilebuf);
-	regex = tv_get_number(&argvars[6]);
-	nosort = 0; // not available as a list argument
-    }
-    else if (argvars[0].v_type == VAR_DICT && argvars[0].vval.v_dict != NULL)
-    {
-	dict_T *dict = argvars[0].vval.v_dict;
-	dictitem_T *dict_item;
-
-	if (dict_item = dict_find(dict, "items", -1))
-	    list_items = dict_item->di_tv.vval.v_list;
-	if (dict_item = dict_find(dict, "str", -1))
-	    input_str = tv_get_string_buf(&dict_item->di_tv, strbuf);
-	if (dict_item = dict_find(dict, "limit", -1))
-	    match_limit = tv_get_number(&dict_item->di_tv);
-	if (dict_item = dict_find(dict, "mmode", -1))
-	    mmode = tv_get_string_buf(&dict_item->di_tv, mmodebuf);
-	if (dict_item = dict_find(dict, "ispath", -1))
-	    ispath = tv_get_number(&dict_item->di_tv);
-	if (dict_item = dict_find(dict, "crfile", -1))
-	    crfile = tv_get_string_buf(&dict_item->di_tv, crfilebuf);
-	if (dict_item = dict_find(dict, "regex", -1))
-	    regex = tv_get_number(&dict_item->di_tv);
-	if (dict_item = dict_find(dict, "nosort", -1))
-	    nosort = tv_get_number(&dict_item->di_tv);
-    }
-    else
-    {
-	emsg(_(e_dictionary_required));
-	return;
-    }
-
-    if (!list_items || !input_str)
-    {
-	emsg(_(e_invalid_argument_str));
-	return;
-    }
-
-    // allocate output list
-    if (rettv_list_alloc(rettv) == FAIL)
-    {
-	emsg("list alloc fail");
-	return;
-    }
-
-    const int search_item_count = list_items->lv_len;
-    buf_T* crfile_buf = ispath && crfile ? buflist_findname_exp(crfile) : NULL;
-    int search_mode = 0;
-    int match_count = 0;
-
-    bore_ctrlp_search_item_t* search_items = (bore_ctrlp_search_item_t*)alloc(sizeof(bore_ctrlp_search_item_t) * search_item_count);
-    int* search_lengths = (int*)alloc(sizeof(int) * search_item_count);
-    char_u** matches = (char_u**)alloc(sizeof(char_u*) * search_item_count);
-
-    if (0 == strcmp(mmode, "filename-only"))
-	search_mode = 1;
-    else if (0 == strcmp(mmode, "first-non-tab"))
-	search_mode = 2;
-    else if (0 == strcmp(mmode, "until-last-tab"))
-	search_mode = 3;
-    else if (0 == strcmp(mmode, "full-line"))
-	search_mode = 0;
-
-    const bore_ctrlp_mmode_func mmode_funcs[4] = {
-	bore_ctrlp_mmode_fullline,
-	bore_ctrlp_mmode_filename,
-	bore_ctrlp_mmode_firstnonttab,
-	bore_ctrlp_mmode_untillastab
-    };
-    const bore_ctrlp_mmode_func mmode_func = mmode_funcs[search_mode];
-
-    // fill search items using the correct search_mode function
-    {
-	listitem_T *li;
-	int i = 0;
-	for (li = list_items->lv_first; li != NULL; li = li->li_next)
-	{
-	    search_items[i].str = li->li_tv.vval.v_string;
-	    mmode_func(search_items + i, search_lengths + i);
-	    ++i;
-	}
-    }
-
-    int input_str_ignorecase = ignorecase(input_str);
-    char_u* input_str_case_prefix = input_str_ignorecase ? "\\c" : "\\C";
-
-    do_cmdline_cmd("sy clear CtrlPMatch");
-    do_cmdline_cmd("call clearmatches()");
-
-    // no search
-    if (input_str[0] == '\0')
-    {
-	int search_idx = 0;
-	for (; search_idx < search_item_count; ++search_idx)
-	{
-	    matches[match_count++] = search_items[search_idx].str;
-	    if (match_limit > 0 && match_count >= match_limit)
-		break;
-	}
-    }
-    // regex search
-    else if (regex)
-    {
-	char_u input_str_with_case[MAXPATHL];
-	strcpy(input_str_with_case, input_str_case_prefix);
-
-	if (1 == search_mode) // only-filename, don't match anything in path
-	    vim_strcat(input_str_with_case, "\\([^\\/\\\\]*$\\)\\@=", MAXPATHL);
-	vim_strcat(input_str_with_case, input_str, MAXPATHL);
-
-	// regex - find all matches
-	{
-	    regmatch_T regmatch;
-	    regmatch.regprog = vim_regcomp(input_str_with_case, RE_MAGIC + RE_STRING);
-	    if (regmatch.regprog == NULL)
-	    {
-		emsg("regexp compile fail");
-		goto error;
-	    }
-	    int search_idx = 0;
-	    for (; search_idx < search_item_count; ++search_idx)
-	    {
-		char_u *search = search_items[search_idx].start;
-		int isMatch = vim_regexec(&regmatch, search, 0);
-		if (isMatch)
-		{
-		    matches[match_count++] = search_items[search_idx].str;
-		    if (match_limit > 0 && match_count >= match_limit)
-			break;
-		}
-	    }
-	    vim_regfree(regmatch.regprog);
-	}
-
-	// regex - syntax highlight all matches
-	{
-	    char_u* pattern;
-	    if (1 == search_mode)
-	    {
-		// ctrlp vimscript reference: substitute(a:input, '\$\@<!$', '\\ze[^\\/]*$', 'g')
-		pattern = do_string_sub(input_str, MAXPATHL, "\\$\\@<!$", "\\\\ze[^\\\\/]*$", NULL, "g", NULL);
-	    }
-	    else
-	    {
-		// ctrlp vimscript reference: substitute(a:input, '\\\@<!\^', '^> \\zs', 'g')
-		pattern = do_string_sub(input_str, MAXPATHL, "\\\\@<!\\^", "^> \\\\zs", NULL, "g", NULL);
-	    }
-	    vim_snprintf((char*)IObuff, IOSIZE, "call matchadd('CtrlPMatch', '%s')", input_str_with_case);
-	    do_cmdline_cmd(IObuff);
-	    vim_free(pattern);
-	}
-    }
-    // substring search
-    else
-    {
-	int numfilters = 0;
-	char_u* filters[64];
-
-	// substring - if ignorecase, convert to lower case
-	if (input_str_ignorecase)
-	{
-	    char_u* s = input_str;
-	    for (; *s; ++s)
-		*s = TOLOWER_LOC(*s);
-	}
-
-	// substring - fill all substring filters and corresponding syntax highlighting patterns
-	{
-	    char_u syntax_pattern[MAXPATHL];
-	    char_u* filter = (char_u*) strtok((char*)input_str, " ");
-	    while (filter != NULL && numfilters < 64)
-	    {
-		filters[numfilters++] = filter;
-
-		// add syntax highlighting for every filter, i.e. every substring match
-		{
-		    // TODO-pkack use temp buffer instead of allocation for escaped string
-		    char_u* pattern = vim_strsave_escaped(filter, "^$.*~\\");
-		    strcpy(syntax_pattern, input_str_case_prefix);
-		    if (1 == search_mode) // only-filename, don't match anything in path
-			vim_strcat(syntax_pattern, "\\([^\\/\\\\]*$\\)\\@=", MAXPATHL);
-		    vim_strcat(syntax_pattern, pattern, MAXPATHL);
-		    vim_snprintf((char*)IObuff, IOSIZE, "call matchadd('CtrlPMatch', '%s')", syntax_pattern);
-		    do_cmdline_cmd(IObuff);
-		    vim_free(pattern);
-		}
-		filter = (char_u*) strtok(NULL, " ");
-	    }
-	}
-
-	// substring - for every search item, find match for all filters
-	char buf[MAXPATHL];
-	int search_idx = 0;
-	for (; search_idx < search_item_count; ++search_idx)
-	{
-	    char_u *search;
-	    if (input_str_ignorecase)
-	    {
-		char_u* src = search_items[search_idx].start;
-		char_u* dst = buf;
-		int j = 0;
-		for (; *src && j < MAXPATHL - 1; ++src, ++dst, ++j)
-		    *dst = TOLOWER_LOC(*src);
-		*dst = '\0';
-		search = buf;
-	    }
-	    else
-	    {
-		search = search_items[search_idx].start;
-	    }
-
-	    int f = 0;
-	    for (; f < numfilters; ++f)
-	    {
-		if (!strstr(search, filters[f]))
-		    break;
-	    }
-
-	    if (f == numfilters)
-	    {
-		// in tab substring modes (mode 2 and 3)
-		if (search_mode & 2)
-		{
-		    // add back the non-searchable part of the string with a tab character
-		    if (search_lengths[search_idx] > 0)
-			search_lengths[search_idx] = '\t';
-		}
-
-		matches[match_count++] = search_items[search_idx].str;
-		if (match_limit > 0 && match_count >= match_limit)
-		    break;
-	    }
-
-	}
-    }
-
-    // append result items
-    if (match_count > 0)
-    {
-	do_cmdline_cmd("cal matchadd('CtrlPLinePre', '^>')");
-
-	if (crfile_buf != NULL)
-	{
-	    int match_idx = 0;
-	    if (nosort)
-	    {
-		// exclude current file from results
-		for (; match_idx < match_count; ++match_idx)
-		{
-		    if ((NULL == crfile_buf->b_sfname || 0 != STRCMP(matches[match_idx], crfile_buf->b_sfname)) &&
-			(NULL == crfile_buf->b_ffname || 0 != STRCMP(matches[match_idx], crfile_buf->b_ffname)))
-		    {
-			list_append_string(rettv->vval.v_list, matches[match_idx], -1);
-		    }
-		}
-	    }
-	    else
-	    {
-		// do sorting based on longest path string matching with current file
-		bore_sortfilenames(matches, match_count, crfile_buf->b_ffname);
-		if ((crfile_buf->b_sfname && 0 == STRCMP(matches[match_idx], crfile_buf->b_sfname)) ||
-		    (crfile_buf->b_ffname && 0 == STRCMP(matches[match_idx], crfile_buf->b_ffname)))
-		{
-		    ++match_idx; // skip current file
-		}
-		for (; match_idx < match_count; ++match_idx)
-		    list_append_string(rettv->vval.v_list, matches[match_idx], -1);
-	    }
-	}
-	else
-	{
-	    int match_idx = 0;
-	    for (; match_idx < match_count; ++match_idx)
-		list_append_string(rettv->vval.v_list, matches[match_idx], -1);
-	}
-    }
-
-error:
-    free(search_items);
-    free(search_lengths);
-    free(matches);
 }
 
 #endif
