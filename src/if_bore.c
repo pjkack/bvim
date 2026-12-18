@@ -173,6 +173,11 @@ void bore_alloc_free(bore_alloc_t* p)
 }
 
 static bore_t* g_bore = 0;
+#ifdef FEAT_EVAL
+typedef struct bore_filtercache_T bore_filtercache_T;
+static void bore_filtercache_free(void);
+static bore_filtercache_T* bore_filtercache_get(bore_t* b);
+#endif
 
 static void bore_free(bore_t* b)
 {
@@ -1854,17 +1859,28 @@ static int bore_match_proj(bore_t* b, char* str)
     return best_i;
 }
 
+/*
+ * Set global variable "name" (e.g. "g:bore_base_dir") to string "value",
+ * without an Ex command, so that it works from Vim9 script and any value.
+ */
+static void bore_set_gvar(const char* name, const char* value)
+{
+#ifdef FEAT_EVAL
+    typval_T tv;
+
+    tv.v_type = VAR_STRING;
+    tv.v_lock = 0;
+    tv.vval.v_string = (char_u*)value;
+    set_var((char_u*)name, &tv, TRUE);
+#endif
+}
+
 static void bore_set_proj(bore_t* b, int proj_index)
 {
-    char buf[BORE_MAX_PATH];
     bore_proj_t* projects = (bore_proj_t*)b->proj_alloc.base;
 
-    if (proj_index >=0)
-        sprintf(buf, "let g:bore_proj_path=\'%s\'",
-            bore_rel_path(b, projects[proj_index].project_file_path));
-    else
-        strcpy(buf, "let g:bore_proj_path=\'\'");
-    do_cmdline_cmd(buf);
+    bore_set_gvar("g:bore_proj_path", proj_index >= 0
+            ? bore_rel_path(b, projects[proj_index].project_file_path) : "");
 }
 
 static void bore_set_sln_config(bore_t* b, int sln_config)
@@ -1874,12 +1890,12 @@ static void bore_set_sln_config(bore_t* b, int sln_config)
 
     b->sln_config = sln_config;
     if (b->sln_config >=0)
-        sprintf(buf, "let g:bore_sln_config=\'%s|%s\'",
+        vim_snprintf(buf, sizeof(buf), "%s|%s",
             bore_str(b, sln_configs[b->sln_config].config),
             bore_str(b, sln_configs[b->sln_config].platform));
     else
-        strcpy(buf, "let g:bore_sln_config=\'\'");
-    do_cmdline_cmd(buf);
+        buf[0] = NUL;
+    bore_set_gvar("g:bore_sln_config", buf);
 }
 
 static void bore_init_sln_config(bore_t* b)
@@ -1918,7 +1934,6 @@ static void bore_load_sln(const char* path)
     g_bore_async_execute_context.wait_thread = INVALID_HANDLE_VALUE;
     g_bore_async_execute_context.result_handle = INVALID_HANDLE_VALUE;
 
-    char buf[BORE_MAX_PATH];
     int i;
     char* c;
     bore_t* b = (bore_t*)alloc(sizeof(bore_t));
@@ -1941,9 +1956,9 @@ static void bore_load_sln(const char* path)
     if (FAIL == bore_extract_sln_from_path(b, path))
         goto fail;
 
-    sprintf(buf, "cd %s", bore_str(b, b->sln_dir));
+    // like ":cd", also for a directory with spaces
     ++msg_silent;
-    do_cmdline_cmd(buf);
+    changedir_func((char_u*)bore_str(b, b->sln_dir), FALSE, CDSCOPE_GLOBAL);
     --msg_silent;
 
     if (!g_bore || STRICMP(bore_str(g_bore, g_bore->sln_name), bore_str(b, b->sln_name)))
@@ -1999,17 +2014,21 @@ static void bore_load_sln(const char* path)
         goto fail;
     BORE_VIMPROFILE_STOP("bore_write_filelist_to_file");
 
-    sprintf(buf, "let g:bore_base_dir=\'%s\'", bore_str(b, b->sln_dir));
-    do_cmdline_cmd(buf);
-
-    sprintf(buf, "let g:bore_filelist_file=\'%s\'", bore_str(b, b->sln_filelist));
-    do_cmdline_cmd(buf);
+    bore_set_gvar("g:bore_base_dir", bore_str(b, b->sln_dir));
+    bore_set_gvar("g:bore_filelist_file", bore_str(b, b->sln_filelist));
 
     bore_set_proj(b, -1);
 
     bore_find_cancel();  // a search may still use the old solution
+#ifdef FEAT_EVAL
+    bore_filtercache_free();  // it points into the old solution
+#endif
     bore_free(g_bore);
     g_bore = b;
+#ifdef FEAT_EVAL
+    // now instead of when typing the first character in :BorePick
+    bore_filtercache_get(b);
+#endif
     return;
 
 fail:
@@ -2764,6 +2783,219 @@ bore_file_t* bore_find_file(char* fn)
 
 #if defined(FEAT_EVAL)
 
+// The previous results bore_filter() keeps for narrowing.
+#define BORE_FILTER_HISTORY 32
+
+/*
+ * The files of the loaded solution prepared for bore_filter(), built on first
+ * use: computing the relative path, its length and file name for every file
+ * on every keystroke is slow for 200000 files, and so is case folding.
+ */
+struct bore_filtercache_T
+{
+    bore_t* b;              // the solution, NULL when not built
+    int count;
+    const char** paths;     // relative paths
+    char* lc;               // the paths in lower case, NUL separated
+    u32* lc_off;
+    unsigned short* len;    // path length, at most 0xffff
+    unsigned short* base;   // offset of the file name
+
+    // the matches of recent queries, a query extending one of them only
+    // needs to look at its matches, e.g. while typing or deleting
+    int hist_count;
+    char* hist_query[BORE_FILTER_HISTORY];
+    int* hist_idx[BORE_FILTER_HISTORY];
+    int hist_len[BORE_FILTER_HISTORY];
+};
+
+static bore_filtercache_T g_filtercache;
+
+static void bore_filtercache_free(void)
+{
+    bore_filtercache_T* c = &g_filtercache;
+    int i;
+
+    vim_free(c->paths);
+    vim_free(c->lc);
+    vim_free(c->lc_off);
+    vim_free(c->len);
+    vim_free(c->base);
+    for (i = 0; i < c->hist_count; ++i)
+    {
+        vim_free(c->hist_query[i]);
+        vim_free(c->hist_idx[i]);
+    }
+    vim_memset(c, 0, sizeof(*c));
+}
+
+static bore_filtercache_T* bore_filtercache_get(bore_t* b)
+{
+    bore_filtercache_T* c = &g_filtercache;
+    const bore_file_t* files = (const bore_file_t*)b->file_alloc.base;
+    size_t total = 0;
+    size_t pos = 0;
+    int i;
+
+    if (c->b == b && c->count == b->file_count)
+        return c;
+    bore_filtercache_free();
+
+    c->count = b->file_count;
+    c->paths = ALLOC_MULT(const char*, c->count + 1);
+    c->lc_off = ALLOC_MULT(u32, c->count + 1);
+    c->len = ALLOC_MULT(unsigned short, c->count + 1);
+    c->base = ALLOC_MULT(unsigned short, c->count + 1);
+    if (c->paths == NULL || c->lc_off == NULL || c->len == NULL || c->base == NULL)
+        goto fail;
+    for (i = 0; i < c->count; ++i)
+    {
+        const char* p = bore_rel_path(b, files[i].file);
+        const char* s;
+        size_t len = STRLEN(p);
+
+        c->paths[i] = p;
+        c->len[i] = (unsigned short)MIN(len, 0xffff);
+        c->base[i] = 0;
+        for (s = p; *s && s - p < 0xffff; ++s)
+        {
+            if (*s == '\\' || *s == '/')
+                c->base[i] = (unsigned short)(s + 1 - p);
+        }
+        total += len + 1;
+    }
+    if (total >= 0xffffffffu || (c->lc = alloc(total + 1)) == NULL)
+        goto fail;
+    for (i = 0; i < c->count; ++i)
+    {
+        const char* p = c->paths[i];
+
+        c->lc_off[i] = (u32)pos;
+        // TOLOWER_ASC() is a macro that evaluates its argument more than once
+        for (; *p; ++p)
+            c->lc[pos++] = TOLOWER_ASC((u8)*p);
+        c->lc[pos++] = NUL;
+    }
+    c->b = b;
+    return c;
+
+fail:
+    bore_filtercache_free();
+    return NULL;
+}
+
+/*
+ * The longest recent query that "query" extends, -1 when there is none.  Its
+ * matches include all matches of "query": a longer term or another term can
+ * only remove matches, an upper case character makes matching case sensitive.
+ */
+static int bore_filtercache_find(bore_filtercache_T* c, const char* query)
+{
+    int best = -1;
+    size_t best_len = 0;
+    int i;
+
+    for (i = 0; i < c->hist_count; ++i)
+    {
+        size_t len = STRLEN(c->hist_query[i]);
+
+        if ((best < 0 || len > best_len)
+                && STRNCMP(query, c->hist_query[i], len) == 0)
+        {
+            best = i;
+            best_len = len;
+        }
+    }
+    return best;
+}
+
+/*
+ * Remember the matches "idx" (taken over) of "query".  Only the queries that
+ * "query" extends are kept, they are what deleting characters needs.
+ */
+static void bore_filtercache_add(bore_filtercache_T* c, const char* query,
+        int* idx, int count)
+{
+    char_u* q = vim_strsave((char_u*)query);
+    int n = 0;
+    int i;
+
+    if (q == NULL)
+    {
+        vim_free(idx);
+        return;
+    }
+    for (i = 0; i < c->hist_count; ++i)
+    {
+        size_t len = STRLEN(c->hist_query[i]);
+
+        if (STRNCMP(query, c->hist_query[i], len) == 0
+                && STRLEN(query) != len)
+        {
+            c->hist_query[n] = c->hist_query[i];
+            c->hist_idx[n] = c->hist_idx[i];
+            c->hist_len[n] = c->hist_len[i];
+            ++n;
+        }
+        else
+        {
+            vim_free(c->hist_query[i]);
+            vim_free(c->hist_idx[i]);
+        }
+    }
+    if (n == BORE_FILTER_HISTORY)
+    {
+        // drop the shortest query, it has the most matches
+        vim_free(c->hist_query[0]);
+        vim_free(c->hist_idx[0]);
+        mch_memmove(c->hist_query, c->hist_query + 1, sizeof(char*) * (n - 1));
+        mch_memmove(c->hist_idx, c->hist_idx + 1, sizeof(int*) * (n - 1));
+        mch_memmove(c->hist_len, c->hist_len + 1, sizeof(int) * (n - 1));
+        --n;
+    }
+    c->hist_query[n] = (char*)q;
+    c->hist_idx[n] = idx;
+    c->hist_len[n] = count;
+    c->hist_count = n + 1;
+}
+
+// One part of the files for a bore_filter() thread.
+typedef struct bore_filterscan_T
+{
+    const bore_filtercache_T* c;
+    const bore_pick_query_T* q;
+    const int* cand;        // candidates, NULL for all files
+    int begin;
+    int end;
+    int* found;             // the matches in order
+    int found_count;
+    bore_pick_topk_T topk;
+} bore_filterscan_T;
+
+static void bore_filterscan_run(void* ctx, int part)
+{
+    bore_filterscan_T* s = &((bore_filterscan_T*)ctx)[part];
+    const bore_filtercache_T* c = s->c;
+    const bore_pick_query_T* q = s->q;
+    int k;
+
+    for (k = s->begin; k < s->end; ++k)
+    {
+        int i = s->cand != NULL ? s->cand[k] : k;
+        const char* p = q->ic ? c->lc + c->lc_off[i] : c->paths[i];
+        int score = bore_pick_match_path(q, p, c->len[i], c->base[i], q->ic);
+
+        if (score < 0)
+            continue;
+        s->found[s->found_count++] = i;
+        bore_pick_topk_push(&s->topk, score, 0, i);
+    }
+}
+
+// Files per thread, fewer are scanned by one thread.
+#define BORE_FILTER_PART_MIN 20000
+#define BORE_FILTER_MAX_THREADS 16
+
 /*
  * "bore_filter({pattern} [, {limit}])" function
  *
@@ -2787,6 +3019,8 @@ void f_bore_filter(typval_T *argvars, typval_T *rettv)
     int i;
     list_T* items;
     const bore_file_t* files;
+    const char* query;
+    bore_filtercache_T* c;
 
     if (rettv_dict_alloc(rettv) == FAIL)
         return;
@@ -2811,10 +3045,12 @@ void f_bore_filter(typval_T *argvars, typval_T *rettv)
         return;
     }
 
-    bore_pick_query_init(&q, (char*)tv_get_string(&argvars[0]));
+    query = (char*)tv_get_string(&argvars[0]);
+    bore_pick_query_init(&q, query);
     files = (const bore_file_t*)g_bore->file_alloc.base;
+    c = q.term_count == 0 ? NULL : bore_filtercache_get(g_bore);
 
-    if (q.term_count == 0)
+    if (c == NULL)
     {
         // no filter: the files in sorted order
         total = g_bore->file_count;
@@ -2823,17 +3059,61 @@ void f_bore_filter(typval_T *argvars, typval_T *rettv)
     }
     else if (bore_pick_topk_init(&topk, limit) == OK)
     {
-        for (i = 0; i < g_bore->file_count; ++i)
+        bore_filterscan_T scan[BORE_FILTER_MAX_THREADS];
+        int h = bore_filtercache_find(c, query);
+        const int* cand = h >= 0 ? c->hist_idx[h] : NULL;
+        int cand_count = h >= 0 ? c->hist_len[h] : c->count;
+        int nparts = MAX(1, MIN(MIN(bore_cpu_count(), BORE_FILTER_MAX_THREADS),
+                    cand_count / BORE_FILTER_PART_MIN));
+        int* found = NULL;
+        int n;
+
+        vim_memset(scan, 0, sizeof(scan));
+        for (n = 0; n < nparts; ++n)
         {
-            int score = bore_pick_match(&q, bore_rel_path(g_bore, files[i].file), TRUE);
-            if (score < 0)
-                continue;
-            bore_pick_topk_push(&topk, score, 0, i);
-            ++total;
+            bore_filterscan_T* s = &scan[n];
+
+            s->c = c;
+            s->q = &q;
+            s->cand = cand;
+            s->begin = (int)((long long)cand_count * n / nparts);
+            s->end = (int)((long long)cand_count * (n + 1) / nparts);
+            s->found = ALLOC_MULT(int, s->end - s->begin + 1);
+            if (s->found == NULL || bore_pick_topk_init(&s->topk, limit) == FAIL)
+            {
+                nparts = n + 1;
+                goto done;
+            }
         }
+        bore_parallel_for(nparts, nparts, bore_filterscan_run, scan);
+
+        // the matches in order, for narrowing the next query
+        for (n = 0; n < nparts; ++n)
+            total += scan[n].found_count;
+        found = ALLOC_MULT(int, total + 1);
+        for (n = 0, i = 0; n < nparts; ++n)
+        {
+            int k;
+
+            if (found != NULL)
+                mch_memmove(found + i, scan[n].found, sizeof(int) * scan[n].found_count);
+            i += scan[n].found_count;
+            for (k = 0; k < scan[n].topk.size; ++k)
+                bore_pick_topk_push(&topk, scan[n].topk.heap[k].score, 0,
+                        scan[n].topk.heap[k].idx);
+        }
+        if (found != NULL)
+            bore_filtercache_add(c, query, found, total);
+
         bore_pick_topk_sort(&topk);
         for (i = 0; i < topk.size; ++i)
-            list_append_string(items, (char_u*)bore_rel_path(g_bore, files[topk.heap[i].idx].file), -1);
+            list_append_string(items, (char_u*)c->paths[topk.heap[i].idx], -1);
+done:
+        for (n = 0; n < nparts; ++n)
+        {
+            vim_free(scan[n].found);
+            bore_pick_topk_free(&scan[n].topk);
+        }
         bore_pick_topk_free(&topk);
     }
 

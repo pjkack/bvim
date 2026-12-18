@@ -106,6 +106,61 @@ bore_pick_basename(const char* path)
 }
 
 /*
+ * The score of path "s" that contains all terms of "q", see bore_pick_match().
+ * "len" is its length, "base" the offset of the file name.  "lowered" is set
+ * when "s" is in lower case already, then "q" with "ic" is matched like case
+ * sensitive, which is faster.
+ */
+    int
+bore_pick_rank_path(const bore_pick_query_T* q, const char* s, int len,
+        int base_off, int lowered)
+{
+    const char* base = s + base_off;
+    const char* last;
+    int ic = q->ic && !lowered;
+    int in_base = 0;
+    int tier;
+    int t;
+
+    for (t = 0; t < q->term_count; ++t)
+    {
+        if (bore_pick_find(base, q->terms[t], q->term_len[t], ic))
+            ++in_base;
+    }
+    last = bore_pick_find(base, q->terms[q->term_count - 1],
+            q->term_len[q->term_count - 1], ic);
+
+    if (in_base == q->term_count)
+        tier = 0;
+    else if (last != NULL)
+        tier = 1;
+    else
+        tier = 2;
+    return ((tier * 2 + (last == base ? 0 : 1)) << 16) + MIN(len, 0xffff);
+}
+
+/*
+ * Like bore_pick_match() for a path with "len" and "base_off" known, see
+ * bore_pick_rank_path().
+ */
+    int
+bore_pick_match_path(const bore_pick_query_T* q, const char* s, int len,
+        int base_off, int lowered)
+{
+    int ic = q->ic && !lowered;
+    int t;
+
+    if (q->term_count == 0)
+        return 0;
+    for (t = 0; t < q->term_count; ++t)
+    {
+        if (!bore_pick_find(s, q->terms[t], q->term_len[t], ic))
+            return -1;
+    }
+    return bore_pick_rank_path(q, s, len, base_off, lowered);
+}
+
+/*
  * Return -1 when "s" does not contain all terms of "q", otherwise a score
  * where lower is better.
  * For a path ("is_path" set) the matches where all terms are in the file name
@@ -131,28 +186,7 @@ bore_pick_match(const bore_pick_query_T* q, const char* s, int is_path)
     len = (int)MIN(STRLEN(s), 0xffff);
 
     if (is_path)
-    {
-        const char* base = bore_pick_basename(s);
-        const char* last;
-        int in_base = 0;
-        int tier;
-
-        for (t = 0; t < q->term_count; ++t)
-        {
-            if (bore_pick_find(base, q->terms[t], q->term_len[t], q->ic))
-                ++in_base;
-        }
-        last = bore_pick_find(base, q->terms[q->term_count - 1],
-                q->term_len[q->term_count - 1], q->ic);
-
-        if (in_base == q->term_count)
-            tier = 0;
-        else if (last != NULL)
-            tier = 1;
-        else
-            tier = 2;
-        return ((tier * 2 + (last == base ? 0 : 1)) << 16) + len;
-    }
+        return bore_pick_rank_path(q, s, len, (int)(bore_pick_basename(s) - s), FALSE);
     else
     {
         const char* p = s;

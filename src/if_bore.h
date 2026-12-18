@@ -194,6 +194,8 @@ typedef struct bore_pick_topk_T
 
 void bore_pick_query_init(bore_pick_query_T* q, const char* pattern);
 int bore_pick_match(const bore_pick_query_T* q, const char* s, int is_path);
+int bore_pick_match_path(const bore_pick_query_T* q, const char* s, int len, int base_off, int lowered);
+int bore_pick_rank_path(const bore_pick_query_T* q, const char* s, int len, int base_off, int lowered);
 int bore_pick_topk_init(bore_pick_topk_T* k, int cap);
 void bore_pick_topk_push(bore_pick_topk_T* k, int score, int src, int idx);
 void bore_pick_topk_sort(bore_pick_topk_T* k);
