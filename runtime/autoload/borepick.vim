@@ -4,7 +4,7 @@ vim9script
 # The filtering is done natively by bore_filter(), bore_filterlist(),
 # bore_listfiles() and bore_tags(); this script handles the sources and the
 # popup.  See :BorePick in plugin/borepick.vim and the BVIM README.
-# Last Change:	2026 Dec 06
+# Last Change:	2026 Dec 19
 
 def SetHighlights()
   # matches and the typed text: subtle, readable on the selected line too
@@ -144,12 +144,14 @@ enddef
 #
 # InitSource() sets in "state":
 #   title    popup title
-#   native   function(query, limit) returning the entries (kept in "items"),
+#   native   function(query, limit) returning the matches (kept in "items"),
 #            for sources that filter natively; otherwise:
 #   lines    list of strings to filter with bore_filterlist()
 #   rank     'path' (rank as paths), 'text' or 'none' (keep the order)
-#   Make     function(index) returning the entry for lines[index], called
-#            by Entry() for the matches in "idx" when they are shown
+#   Make     function(index) returning the entry for items[index] or
+#            lines[index], called by Entry() for matches when they are shown
+#   Layout   optional function(count), called before Make() is used for the
+#            first "count" entries
 #   message  text to show when there are no entries
 # An entry is a dict with "text" and the location: "file", "bufnr", "lnum",
 # "pattern" (tag search command), "tag" (tag name) or "qfnr".
@@ -296,19 +298,21 @@ def Wide(strs: list<string>): number
   return longest > most + 20 ? max([most, 20]) : max([longest, 1])
 enddef
 
-# Format tags in aligned columns for a popup line of "width" characters.
-# Sets state.cols for the column highlighting.
-def FormatTags(tags: list<dict<any>>, with_file: bool, width: number): list<string>
-  var kinds = tags->mapnew((_, t) => KindLabel(t))
-  var names = tags->mapnew((_, t) => DisplayName(t))
-  var files = !with_file ? [] : tags->mapnew((_, t) => Rel(t.filename)
-    .. (TagLine(t) > 0 ? ':' .. TagLine(t) : ''))
-  # without the file: the line number in a column after the kind
-  var lnums = with_file ? [] : tags->mapnew((_, t) => TagLine(t) > 0 ? string(TagLine(t)) : '')
-  var kw = max(kinds->mapnew((_, s) => strlen(s)) + [1])
-  var lw = with_file ? 0 : max(lnums->mapnew((_, s) => strlen(s)) + [1])
-  var nmax = max(names->mapnew((_, s) => strlen(s)) + [1])
-  var fmax = with_file ? max(files->mapnew((_, s) => strlen(s)) + [1]) : 0
+# The shown columns of a tag: the kind, the line number (without the file),
+# the name and the file (with the file).
+def TagParts(t: dict<any>, with_file: bool): list<string>
+  var lnum = TagLine(t) > 0 ? string(TagLine(t)) : ''
+  return [KindLabel(t), with_file ? '' : lnum, DisplayName(t),
+    with_file ? Rel(t.filename) .. (lnum == '' ? '' : ':' .. lnum) : '']
+enddef
+
+# The column widths for the TagParts() of tags, for a popup line of "width"
+# characters.  Sets state.cols for the column highlighting.
+def TagWidths(parts: list<list<string>>, with_file: bool, width: number): dict<number>
+  var kw = max(parts->mapnew((_, p) => strlen(p[0])) + [1])
+  var lw = with_file ? 0 : max(parts->mapnew((_, p) => strlen(p[1])) + [1])
+  var nmax = max(parts->mapnew((_, p) => strlen(p[2])) + [1])
+  var fmax = with_file ? max(parts->mapnew((_, p) => strlen(p[3])) + [1]) : 0
 
   # gutter, kind, two spaces, [line number, two spaces,] name, two spaces, file
   var avail = max([40, width - 1 - kw - 2 - (with_file ? 2 : lw + 2)])
@@ -319,24 +323,35 @@ def FormatTags(tags: list<dict<any>>, with_file: bool, width: number): list<stri
   elseif nmax + fmax > avail
     # the file gets what the names leave, ignoring a few very long names,
     # but at least a third
-    fw = min([fmax, max([avail - Wide(names), avail / 3])])
+    fw = min([fmax, max([avail - Wide(parts->mapnew((_, p) => p[2])), avail / 3])])
     nw = min([nmax, avail - fw])
   endif
 
   state.cols = {kind: [2, 2 + kw], file: with_file ? 2 + kw + 2 + nw + 2 : 0,
     lnum: with_file ? [] : [2 + kw + 2, 2 + kw + 2 + lw]}
-  var out: list<string> = []
-  for i in range(len(tags))
-    var name = strlen(names[i]) > nw ? TruncateParams(names[i], nw) : names[i]
-    var line = Pad(kinds[i], kw) .. '  '
-    if with_file
-      line ..= Pad(name, nw) .. '  ' .. TruncatePath(files[i], fw)
-    else
-      line ..= repeat(' ', lw - strlen(lnums[i])) .. lnums[i] .. '  ' .. name
-    endif
-    add(out, line)
-  endfor
-  return out
+  return {kind: kw, lnum: lw, name: nw, file: fw}
+enddef
+
+# Format the TagParts() of a tag in columns with the TagWidths().
+def FormatTag(p: list<string>, w: dict<number>): string
+  var name = strlen(p[2]) > w.name ? TruncateParams(p[2], w.name) : p[2]
+  var line = Pad(p[0], w.kind) .. '  '
+  if w.file > 0
+    return line .. Pad(name, w.name) .. '  ' .. TruncatePath(p[3], w.file)
+  endif
+  return line .. repeat(' ', w.lnum - strlen(p[1])) .. p[1] .. '  ' .. name
+enddef
+
+# Format tags in aligned columns for a popup line of "width" characters.
+def FormatTags(tags: list<dict<any>>, with_file: bool, width: number): list<string>
+  var parts = tags->mapnew((_, t) => TagParts(t, with_file))
+  var widths = TagWidths(parts, with_file, width)
+  return parts->mapnew((_, p) => FormatTag(p, widths))
+enddef
+
+# The text to filter a tag on: all the shown columns, not shortened.
+def TagFilterText(t: dict<any>, with_file: bool): string
+  return join(TagParts(t, with_file), '  ')
 enddef
 
 def TagEntry(t: dict<any>, text: string): dict<any>
@@ -347,11 +362,6 @@ def TagEntry(t: dict<any>, text: string): dict<any>
     pattern: get(t, 'cmd', ''),
     tag: t.name,
   }
-enddef
-
-def TagEntries(tags: list<dict<any>>, with_file: bool): list<dict<any>>
-  var texts = FormatTags(tags, with_file, state.width)
-  return tags->mapnew((i, t) => TagEntry(t, texts[i]))
 enddef
 
 # Put definitions before declarations (C/C++ prototypes and externs).
@@ -376,11 +386,12 @@ enddef
 def InitBore(arg: string): bool
   var root = bore_filter('', 1).root
   state.title = 'Bore ' .. root
-  state.native = (q: string, limit: number): list<dict<any>> => {
+  state.native = (q: string, limit: number): list<any> => {
     var r = bore_filter(q, limit)
     state.total = r.total
-    return r.items->mapnew((_, s) => ({text: s, file: r.root .. s}))
+    return r.items
   }
+  state.Make = (i) => ({text: state.items[i], file: root .. state.items[i]})
   if root == ''
     state.message = 'No solution loaded, use :boresln'
   endif
@@ -521,6 +532,7 @@ def InitLines(arg: string): bool
   var file = expand('#' .. buf .. ':p')
   state.title = 'Lines ' .. expand('#' .. buf .. ':t')
   state.topdown = true
+  state.in_buffer = true
   SetList(lines, 'none', (i) => ({text: lines[i], bufnr: buf, lnum: i + 1,
     file: file}))
   return true
@@ -566,12 +578,13 @@ def InitBufTags(arg: string): bool
   endif
   # top to bottom, like the file
   tags = tags->sort((a, b) => TagLine(a) - TagLine(b))
-  # filter on the whole names, show them formatted
+  # filter on the whole columns, show them formatted
   var shown = FormatTags(tags, false, state.width)
   state.title = 'Tags ' .. fnamemodify(file, ':t')
   state.topdown = true
+  state.in_buffer = true
   state.message = 'No tags for this file'
-  SetList(tags->mapnew((_, t) => DisplayName(t)), 'none',
+  SetList(tags->mapnew((_, t) => TagFilterText(t, false)), 'none',
     (i) => TagEntry(tags[i], shown[i]))
   return true
 enddef
@@ -586,11 +599,23 @@ def InitTags(arg: string): bool
   endif
   echo 'BorePick: reading tags ...'
   redraw
-  state.native = (q: string, limit: number): list<dict<any>> => {
-    var r = bore_tags(substitute(q, '::', ' ', 'g'), {files: tf, limit: limit})
+  var names = Opt('kind_names', true)
+  var opts = {files: tf, kinds: names ? kind_names : {}, cs_kinds: names ? cs_kind_names : {}}
+  state.native = (q: string, limit: number): list<any> => {
+    var r = bore_tags(substitute(q, '::', ' ', 'g'), extend({limit: limit}, opts))
     state.total = r.total
-    return TagEntries(r.items, true)
+    return r.items
   }
+  # Formatting all listed tags takes much longer than finding them: format
+  # only the tags that were shown, the columns fit those.
+  state.Layout = (n: number) => {
+    var done = len(state.parts)
+    if n > done
+      state.parts += state.items[done : n - 1]->mapnew((_, t) => TagParts(t, true))
+      state.widths = TagWidths(state.parts, true, state.width)
+    endif
+  }
+  state.Make = (i) => TagEntry(state.items[i], FormatTag(state.parts[i], state.widths))
   return true
 enddef
 
@@ -621,10 +646,10 @@ def InitTjump(arg: string): bool
     Jump(TagEntry(tags[0], ''), 'edit')
     return false
   endif
-  # filter on the whole names and files, show them formatted
+  # filter on the whole columns, show them formatted
   var shown = FormatTags(tags, true, state.width)
   state.title = 'Tjump ' .. word
-  SetList(tags->mapnew((_, t) => DisplayName(t) .. ' ' .. Rel(t.filename)), 'none',
+  SetList(tags->mapnew((_, t) => TagFilterText(t, true)), 'none',
     (i) => TagEntry(tags[i], shown[i]))
   return true
 enddef
@@ -679,8 +704,9 @@ enddef
 def InitQuickfix(arg: string): bool
   var items = getqflist()
   # filter on the whole text and file name, show it formatted
-  var lines = items->mapnew((_, it) => printf('%s|%d| %s',
-    it.bufnr > 0 ? Rel(fnamemodify(bufname(it.bufnr), ':p')) : '', it.lnum, trim(it.text)))
+  var lines = items->mapnew((_, it) => trim(substitute(it.text, '\t', ' ', 'g')) .. '  '
+    .. (it.bufnr > 0 ? Rel(fnamemodify(bufname(it.bufnr), ':p')) : '')
+    .. (it.lnum > 0 ? ':' .. it.lnum : ''))
   var shown = FormatQuickfix(items, state.width)
   state.title = 'Quickfix ' .. getqflist({title: 0}).title
   state.message = 'The quickfix list is empty'
@@ -702,11 +728,16 @@ def InitSource(name: string, arg: string): bool
   state.rank = 'none'
   state.cols = {}
   state.topdown = false
+  # the current buffer shows the entries, no preview
+  state.in_buffer = false
   state.dirs = []
   state.total = 0
-  if has_key(state, 'native')
-    remove(state, 'native')
-  endif
+  state.parts = []
+  for k in ['native', 'Layout']
+    if has_key(state, k)
+      remove(state, k)
+    endif
+  endfor
   return inits[name](arg)
 enddef
 
@@ -721,6 +752,7 @@ const all_max = 100000
 def Filter(query: string)
   if has_key(state, 'native')
     state.items = state.native(query, Opt('limit', 500))
+    state.parts = []
     return
   endif
   if AllListed()
@@ -744,10 +776,18 @@ enddef
 
 # Listed entry "k", made when it is needed.
 def Entry(k: number): dict<any>
-  if has_key(state, 'native')
-    return state.items[k]
+  var i = has_key(state, 'native') || AllListed() ? k : state.idx[k]
+  if has_key(state, 'Layout')
+    LayoutRows(k + 1)
   endif
-  return state.Make(AllListed() ? k : state.idx[k])
+  return state.Make(i)
+enddef
+
+# Call Layout() for the first "count" entries, rounded up to whole pages: the
+# columns do not move for every line when scrolling.
+def LayoutRows(count: number)
+  var rows = max([1, state.height - 1])
+  state.Layout(min([(count + rows - 1) / rows * rows, len(state.items)]))
 enddef
 
 # Without a query an unranked source lists everything in order, then there
@@ -761,15 +801,23 @@ def AllEntries(): list<dict<any>>
   var n = min([state.total, all_max])
   if n > Count()
     if has_key(state, 'native')
-      # keep the columns of the listed entries for the highlighting
-      var cols = state.cols
-      var all = state.native(state.query, n)
-      state.cols = cols
+      # Make() uses the members of "state", put the listed ones back after it
+      var saved = copy(state)
+      state.items = state.native(state.query, n)
+      state.parts = []
+      if has_key(state, 'Layout')
+        state.Layout(n)
+      endif
+      var all = range(len(state.items))->mapnew((_, i) => state.Make(i))
+      state = saved
       return all
     endif
     return bore_filterlist(state.lines, state.query, {limit: n,
       path: state.rank == 'path', sort: true}).idx
       ->mapnew((_, i) => state.Make(i))
+  endif
+  if has_key(state, 'Layout')
+    LayoutRows(Count())
   endif
   return range(Count())->mapnew((_, k) => Entry(k))
 enddef
@@ -1070,7 +1118,11 @@ def Render()
     state.offset = state.sel - rows + 1
   endif
 
-  var lines = range(state.offset, min([state.offset + rows, n]) - 1)
+  var end = min([state.offset + rows, n])
+  if end > 0 && has_key(state, 'Layout')
+    LayoutRows(end)
+  endif
+  var lines = range(state.offset, end - 1)
     ->mapnew((_, k) => Entry(k))
     ->mapnew((_, e) => (has_key(state.marked, Key(e)) ? state.marker : ' ') .. e.text)
   if n == 0
@@ -1289,12 +1341,16 @@ def KeyFilter(winid: number, key: string): bool
   elseif key == "\<PageDown>" || key == "\<C-f>"
     Move(-up * page)
   elseif key == "\<Tab>"
-    # mark and go to the next item, away from the prompt for a reversed list
+    # mark and go to the next item, like fzf
     ToggleMark()
-    Move(state.reverse ? 1 : -1)
+    Move(1)
   elseif key == "\<S-Tab>"
     ToggleMark()
-    Move(state.reverse ? -1 : 1)
+    Move(-1)
+  elseif key == "\<C-z>"
+    # mark and stay, like ctrlp
+    ToggleMark()
+    Render()
   elseif key == "\<C-a>"
     for e in AllEntries()
       var k = Key(e)
@@ -1351,7 +1407,7 @@ enddef
 
 def SchedulePreview()
   timer_stop(state.ptimer)
-  if !state.preview
+  if !state.preview || state.in_buffer
     ClosePreview()
     return
   endif

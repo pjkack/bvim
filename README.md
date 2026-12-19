@@ -54,9 +54,9 @@ A popup that filters a list while typing, with the filtering done in c code. Spa
 | `files [dir]` | files in `dir` (default the current directory) and its subdirectories, listed natively with threads and cached, `<F5>` refreshes | file name matches first |
 | `buffers` | listed buffers | last used first |
 | `lines` | lines in the current buffer, top to bottom, starting at the cursor line | line order |
-| `buftags` | tags in the current buffer with their line number, from `ctags` on its current text (also unsaved changes), else from the tags files | line order, top to bottom, starting at the cursor |
-| `tags` | all tags in the tags files, indexed in memory once (the 2.2M tags of UE5 are indexed with threads in 0.9 s, then filtered in 5-35 ms; terms also match the scope, `AActor::Begin` works) | exact name, name prefix, shorter name, then types, definitions, declarations |
-| `tjump [name]` | tags matching `name` (default the word under the cursor, `/pattern` for a regexp), jumps directly with one match | current file first, definitions before declarations |
+| `buftags` | tags in the current buffer with their line number, from `ctags` on its current text (also unsaved changes), else from the tags files; terms also match the kind and line number, e.g. `function Foo` | line order, top to bottom, starting at the cursor |
+| `tags` | all tags in the tags files, indexed in memory once (the 2.2M tags of UE5 are indexed with threads in 0.9 s, then a key takes 5-15 ms; terms also match the scope, the kind and the file, `AActor::Begin` and `class AActor` work) | exact name, name prefix, shorter name, then types, definitions, declarations |
+| `tjump [name]` | tags matching `name` (default the word under the cursor, `/pattern` for a regexp), jumps directly with one match; terms also match the kind and `file:line` | current file first, definitions before declarations |
 | `quickfix` | the quickfix list: the text, shortened around the match column, and `file:line` | list order |
 | `rtp` | files in the `'runtimepath'` directories, listed like `files` | file name matches first |
 | `cmd {command}` | the file names output by a shell command, e.g. `:BorePick cmd rg --files`, `<F5>` runs it again | file name matches first |
@@ -65,14 +65,14 @@ Scripts can pick from their own list of files with `borepick#Pick({'lines': [...
 `command! -nargs=+ Rg execute 'silent grep! '.shellescape(<q-args>, 1).' .' | BorePick quickfix` (with `grepprg=rg\ --vimgrep`; `execute` because `:grep` passes a `|` to the shell, and the `.` because rg reads stdin without a path when it is not a terminal)
 `command! -nargs=? Es call borepick#Pick({'title': 'Everything', 'lines': systemlist('es -n 10000 '.<q-args>)})`
 
-The layout: at the bottom of the screen with the prompt on the last line and the best match above it, a preview of the selected file above. Keys:
+The layout: at the bottom of the screen with the prompt on the last line and the best match above it, a preview of the selected file above (not for `lines` and `buftags`, the current buffer shows them). Keys:
 
 | key | action |
 |---|---|
 | `<CR>`, `<C-v>`, `<C-x>`/`<C-s>`, `<C-t>` | open in the current window (jumps to a window showing it), a vertical split, a split, a tab |
 | `<C-k>`/`<C-p>`/`<Up>`, `<C-j>`/`<C-n>`/`<Down>` | move the selection up, down |
 | `<C-b>`/`<PageUp>`, `<C-f>`/`<PageDown>` | move a page |
-| `<Tab>`, `<S-Tab>` | mark and move up, down; `<CR>` opens all marked |
+| `<Tab>`, `<S-Tab>`, `<C-z>` | mark and move to the next, the previous item, mark and stay; `<CR>` opens all marked |
 | `<C-a>`, `<C-d>` | mark all listed, unmark all |
 | `<C-q>` | marked (or all listed) items to the quickfix list |
 | `<C-Right>`, `<C-Left>` | next, previous source (`g:borepick_cycle`) |
@@ -84,7 +84,7 @@ The layout: at the bottom of the screen with the prompt on the last line and the
 
 Tags are shown in aligned columns: kind (e.g. `function`, `class`), `ReturnType Scope::Name(Type a, Type b)` or the source line of a type, and `file:line`. Long names are shortened by collapsing the last parameters to `, ..` and long paths keep the file name. Kind, line number and file are highlighted with `BorePickKind`, `BorePickLineNr` and `BorePickFile`.
 
-Tag jumps can be undone with `CTRL-T`. Options: `g:borepick_height` (15), `g:borepick_limit` (500, listed items for ranked sources, the others list all matches), `g:borepick_marker` (`▶` with DirectX `'renderoptions'`, else `*`), `g:borepick_reverse` (1, prompt at the bottom), `g:borepick_preview` (1), `g:borepick_preview_height` (a third of the screen with the border), `g:borepick_ignore_dirs` (directory names skipped by `files`), `g:borepick_hidden` (0), `g:borepick_mru_max` (1000), `g:borepick_after_jump` (`'zvzz'`), `g:borepick_tjump_only_silent` (1), `g:borepick_prefer_definitions` (1), `g:borepick_kind_names` (1, `function` instead of `f`), `g:borepick_scope_separators` (`['::', '.']`), `g:borepick_buftags_ctags` (1), `g:borepick_buftags_ctags_options`, `g:borepick_hide_cursor` (1), `g:borepick_popup` (a dict of `popup_create()` options) and `g:BorePickPopup` (a function returning one). Highlight groups: `BorePickNormal` and `BorePickBorder` (the popups, default `Normal`), `BorePickSelected` (the selected row, default: the colors of `CursorLine`), `BorePickMatch`, `BorePickPrompt`, `BorePickMarker` (the marker of marked items), `BorePickPromptCursor` (the cursor after the typed text), `BorePickQuery` (the typed text), `BorePickInfo`, `BorePickPreviewLine`, `BorePickKind`, `BorePickLineNr`, `BorePickFile`. Matches are bold and underlined and the file names use the color of C `#include` file names (`String`), they are not highlighted in the preview. Example mappings:
+Tag jumps can be undone with `CTRL-T`. Options: `g:borepick_height` (15), `g:borepick_limit` (500, listed items for ranked sources, the others list all matches), `g:borepick_marker` (`▶` with DirectX `'renderoptions'`, else `*`), `g:borepick_reverse` (1: the prompt at the bottom with the best match above it; 0: the prompt and the best match at the top, all lists top to bottom), `g:borepick_preview` (1), `g:borepick_preview_height` (a third of the screen with the border), `g:borepick_ignore_dirs` (directory names skipped by `files`), `g:borepick_hidden` (0), `g:borepick_mru_max` (1000), `g:borepick_after_jump` (`'zvzz'`), `g:borepick_tjump_only_silent` (1), `g:borepick_prefer_definitions` (1), `g:borepick_kind_names` (1, `function` instead of `f`), `g:borepick_scope_separators` (`['::', '.']`), `g:borepick_buftags_ctags` (1), `g:borepick_buftags_ctags_options`, `g:borepick_hide_cursor` (1), `g:borepick_popup` (a dict of `popup_create()` options) and `g:BorePickPopup` (a function returning one). Highlight groups: `BorePickNormal` and `BorePickBorder` (the popups, default `Normal`), `BorePickSelected` (the selected row, default: the colors of `CursorLine`), `BorePickMatch`, `BorePickPrompt`, `BorePickMarker` (the marker of marked items), `BorePickPromptCursor` (the cursor after the typed text), `BorePickQuery` (the typed text), `BorePickInfo`, `BorePickPreviewLine`, `BorePickKind`, `BorePickLineNr`, `BorePickFile`. Matches are bold and underlined and the file names use the color of C `#include` file names (`String`), they are not highlighted in the preview. Example mappings:
 ```vim
 nnoremap <silent>go    :BorePick bore<CR>
 nnoremap <silent><A-h> :BorePick mru<CR>

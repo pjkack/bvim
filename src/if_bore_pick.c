@@ -397,6 +397,7 @@ done:
 
 #define BORE_PICK_MAX_THREADS 8
 #define BORE_PICK_MIN_PER_THREAD 50000
+#define BORE_TAGSCAN_MAX_THREADS 16
 
 /*
  * The number of threads to use for "work" items.
@@ -797,6 +798,23 @@ done:
  */
 
 #define BORE_TAGIDX_CACHE 8
+#define BORE_TAGHIST_MAX 48
+#define BORE_TAG_MAX_KINDS 256
+
+/*
+ * The result of a query of a tags index.  The same query again, e.g. after
+ * <BS>, is only a lookup.  A query that can only match a subset of "idx" scans
+ * those tags instead of all.
+ */
+typedef struct bore_taghist_T
+{
+    bore_pick_query_T q;
+    char* query;                // the query "q" was made from
+    int file_id;                // see bore_tagidx_query()
+    int total;
+    bore_pick_topk_T topk;      // the best matches, sorted
+    int* idx;                   // all matches, NULL when not kept
+} bore_taghist_T;
 
 typedef struct bore_tagidx_T
 {
@@ -817,19 +835,40 @@ typedef struct bore_tagidx_T
     char* files;        // NUL separated file names, as in the tags file
     char* files_lc;     // "files" in lower case
     u32* scope_id;      // scope of each tag, index in "scope_off", 0 for none
-    u8* kind_pri;       // ranking of the kind of each tag, see bore_kind_pri()
+    u8* kind_id;        // kind of each tag, index in "kind_off", 0 for none
+    u32* name_mask;     // the characters in each tag name, see bore_char_mask()
+    int kind_count;
+    u32* kind_off;      // offset of each kind in "kinds"
+    char* kinds;        // NUL separated kinds, e.g. "f", see bore_tag_kind_key()
     int scope_count;
     u32* scope_off;     // offset of each scope in "scopes"
     char* scopes;       // NUL separated scopes, e.g. "AActor"
     char* scopes_lc;    // "scopes" in lower case
-    // the previous query, to narrow the scan while typing
-    char* last_query;
-    int last_file;
-    int* last_idx;
-    int last_count;
+    // previous queries, for typing and backspacing
+    bore_taghist_T* hist[BORE_TAGHIST_MAX];     // latest first
+    int hist_count;
+    u32 hist_labels;    // hash of the kind labels that were used
 } bore_tagidx_T;
 
 static bore_tagidx_T* g_tagidx[BORE_TAGIDX_CACHE];
+
+    static void
+bore_taghist_free(bore_taghist_T* h)
+{
+    if (h == NULL)
+        return;
+    vim_free(h->query);
+    vim_free(h->idx);
+    bore_pick_topk_free(&h->topk);
+    vim_free(h);
+}
+
+    static void
+bore_taghist_clear(bore_tagidx_T* t)
+{
+    while (t->hist_count > 0)
+        bore_taghist_free(t->hist[--t->hist_count]);
+}
 
     static void
 bore_tagidx_free(bore_tagidx_T* t)
@@ -848,12 +887,14 @@ bore_tagidx_free(bore_tagidx_T* t)
     vim_free(t->files);
     vim_free(t->files_lc);
     vim_free(t->scope_id);
-    vim_free(t->kind_pri);
+    vim_free(t->kind_id);
+    vim_free(t->name_mask);
+    vim_free(t->kind_off);
+    vim_free(t->kinds);
     vim_free(t->scope_off);
     vim_free(t->scopes);
     vim_free(t->scopes_lc);
-    vim_free(t->last_query);
-    vim_free(t->last_idx);
+    bore_taghist_clear(t);
     vim_free(t);
 }
 
@@ -1195,6 +1236,47 @@ bore_tag_parse(const char* s, const char* e, bore_tag_T* tg)
 }
 
 /*
+ * A bit for every letter and some groups of other characters, ignoring case.
+ */
+    static u32
+bore_char_mask(const char* s, size_t len)
+{
+    u32 mask = 0;
+    size_t i;
+
+    for (i = 0; i < len; ++i)
+    {
+        int c = TOLOWER_ASC((u8)s[i]);
+
+        if (c >= 'a' && c <= 'z')
+            mask |= 1u << (c - 'a');
+        else if (c >= '0' && c <= '9')
+            mask |= 1u << (26 + (c - '0') / 4);
+        else
+            mask |= 1u << (c == '_' ? 29 : c == '~' ? 30 : 31);
+    }
+    return mask;
+}
+
+/*
+ * Put the kind of "tg" in "buf", with CTRL-A before it for a C# file, where
+ * some letters have another meaning.  Returns the length.
+ */
+    static size_t
+bore_tag_kind_key(const bore_tag_T* tg, char* buf, size_t size)
+{
+    size_t n = 0;
+    size_t len = MIN(tg->kind_len, size - 1);
+
+    if (tg->kind == NULL)
+        return 0;
+    if (tg->file_len > 3 && STRNICMP(tg->file + tg->file_len - 3, ".cs", 3) == 0)
+        buf[n++] = '\001';
+    memcpy(buf + n, tg->kind, len);
+    return n + len;
+}
+
+/*
  * Indexing a part of a tags file, run by a thread.
  */
 typedef struct bore_tagbuild_T
@@ -1207,11 +1289,13 @@ typedef struct bore_tagbuild_T
     u32* name_off;      // offset in "names"
     u32* file_id;       // index in "files"
     u32* scope_id;      // index in "scopes"
-    u8* kind_pri;
+    u8* kind_id;        // index in "kinds"
+    u32* name_mask;
     char* names;
     size_t names_len;
     bore_strtab_T files;
     bore_strtab_T scopes;
+    bore_strtab_T kinds;
     int ok;
 } bore_tagbuild_T;
 
@@ -1222,10 +1306,12 @@ bore_tagbuild_free(bore_tagbuild_T* b)
     free(b->name_off);
     free(b->file_id);
     free(b->scope_id);
-    free(b->kind_pri);
+    free(b->kind_id);
+    free(b->name_mask);
     free(b->names);
     bore_strtab_clear(&b->files);
     bore_strtab_clear(&b->scopes);
+    bore_strtab_clear(&b->kinds);
     memset(b, 0, sizeof(*b));
 }
 
@@ -1247,14 +1333,18 @@ bore_tagbuild_run(void* arg, int part)
     b->name_off = (u32*)malloc(lines * sizeof(u32));
     b->file_id = (u32*)malloc(lines * sizeof(u32));
     b->scope_id = (u32*)malloc(lines * sizeof(u32));
-    b->kind_pri = (u8*)malloc(lines);
+    b->kind_id = (u8*)malloc(lines);
+    b->name_mask = (u32*)malloc(lines * sizeof(u32));
     // the names are shorter than the lines
     b->names = (char*)malloc(b->end - b->begin + 1);
     if (b->line_off == NULL || b->name_off == NULL || b->file_id == NULL
-            || b->scope_id == NULL || b->kind_pri == NULL || b->names == NULL
+            || b->scope_id == NULL || b->kind_id == NULL
+            || b->name_mask == NULL || b->names == NULL
             || bore_strtab_init(&b->files) == FAIL
             || bore_strtab_init(&b->scopes) == FAIL
-            || bore_strtab_add(&b->scopes, "", 0) != 0)  // no scope
+            || bore_strtab_init(&b->kinds) == FAIL
+            || bore_strtab_add(&b->scopes, "", 0) != 0   // no scope
+            || bore_strtab_add(&b->kinds, "", 0) != 0)   // no kind
         return;
 
     for (p = b->begin; p < b->end; )
@@ -1262,6 +1352,7 @@ bore_tagbuild_run(void* arg, int part)
         const char* nl = memchr(p, '\n', b->end - p);
         const char* eol = nl == NULL ? b->end : nl + 1;
         bore_tag_T tg;
+        char kind[64];
         int id;
 
         if ((p[0] == '!' && eol - p > 6 && STRNCMP(p, "!_TAG_", 6) == 0)
@@ -1285,7 +1376,12 @@ bore_tagbuild_run(void* arg, int part)
         if (id < 0)
             return;
         b->scope_id[b->count] = id;
-        b->kind_pri[b->count] = bore_kind_pri(tg.kind == NULL ? 0 : (u8)tg.kind[0]);
+        id = bore_strtab_add(&b->kinds, kind,
+                                bore_tag_kind_key(&tg, kind, sizeof(kind)));
+        if (id < 0)
+            return;
+        b->kind_id[b->count] = id < BORE_TAG_MAX_KINDS ? id : 0;
+        b->name_mask[b->count] = bore_char_mask(tg.name, tg.name_len);
         ++b->count;
 
 next:
@@ -1325,6 +1421,7 @@ bore_tagidx_build(const char_u* fname)
     int nparts;
     bore_strtab_T files_st;
     bore_strtab_T scopes_st;
+    bore_strtab_T kinds_st;
     size_t names_len = 0;
     int n;
     char_u* tail;
@@ -1332,11 +1429,11 @@ bore_tagidx_build(const char_u* fname)
     memset(parts, 0, sizeof(parts));
     memset(&files_st, 0, sizeof(files_st));
     memset(&scopes_st, 0, sizeof(scopes_st));
+    memset(&kinds_st, 0, sizeof(kinds_st));
 
     t = ALLOC_CLEAR_ONE(bore_tagidx_T);
     if (t == NULL)
         return NULL;
-    t->last_file = -2;
     t->fname = vim_strsave((char_u*)fname);
     if (t->fname == NULL)
         goto fail;
@@ -1388,14 +1485,17 @@ bore_tagidx_build(const char_u* fname)
     t->name_off = ALLOC_MULT(u32, t->count + 1);
     t->file_id = ALLOC_MULT(u32, t->count + 1);
     t->scope_id = ALLOC_MULT(u32, t->count + 1);
-    t->kind_pri = ALLOC_MULT(u8, t->count + 1);
+    t->kind_id = ALLOC_MULT(u8, t->count + 1);
+    t->name_mask = ALLOC_MULT(u32, t->count + 1);
     t->names = (char*)alloc(names_len + 1);
     t->names_lc = (char*)alloc(names_len + 1);
     if (t->line_off == NULL || t->name_off == NULL || t->file_id == NULL
-            || t->scope_id == NULL || t->kind_pri == NULL
+            || t->scope_id == NULL || t->kind_id == NULL
+            || t->name_mask == NULL
             || t->names == NULL || t->names_lc == NULL
             || bore_strtab_init(&files_st) == FAIL
-            || bore_strtab_init(&scopes_st) == FAIL)
+            || bore_strtab_init(&scopes_st) == FAIL
+            || bore_strtab_init(&kinds_st) == FAIL)
         goto fail;
     {
         int pos = 0;
@@ -1407,30 +1507,39 @@ bore_tagidx_build(const char_u* fname)
             bore_tagbuild_T* b = &parts[n];
             u32* fmap = NULL;
             u32* smap = NULL;
+            u32* kmap = NULL;
             int i;
 
             if (bore_strtab_merge(&files_st, &b->files, &fmap) == FAIL
-                    || bore_strtab_merge(&scopes_st, &b->scopes, &smap) == FAIL)
+                    || bore_strtab_merge(&scopes_st, &b->scopes, &smap) == FAIL
+                    || bore_strtab_merge(&kinds_st, &b->kinds, &kmap) == FAIL)
             {
                 free(fmap);
                 free(smap);
+                free(kmap);
                 goto fail;
             }
             for (i = 0; i < b->count; ++i)
             {
+                u32 kind;
+
                 t->line_off[pos + i] = b->line_off[i];
                 t->name_off[pos + i] = (u32)(b->name_off[i] + name_pos);
                 t->file_id[pos + i] = fmap[b->file_id[i]];
                 t->scope_id[pos + i] = smap[b->scope_id[i]];
+                kind = kmap[b->kind_id[i]];
+                t->kind_id[pos + i] = kind < BORE_TAG_MAX_KINDS ? kind : 0;
             }
-            mch_memmove(t->kind_pri + pos, b->kind_pri, b->count);
+            mch_memmove(t->name_mask + pos, b->name_mask, b->count * sizeof(u32));
             mch_memmove(t->names + name_pos, b->names, b->names_len);
             free(fmap);
             free(smap);
+            free(kmap);
             pos += b->count;
             name_pos += b->names_len;
             bore_tagbuild_free(b);
         }
+        t->name_off[t->count] = (u32)names_len;
         t->names[names_len] = NUL;
         for (j = 0; j <= names_len; ++j)
             t->names_lc[j] = (char)TOLOWER_ASC((u8)t->names[j]);
@@ -1438,6 +1547,13 @@ bore_tagidx_build(const char_u* fname)
 
     t->file_count = files_st.count;
     t->scope_count = scopes_st.count;
+    t->kind_count = MIN(kinds_st.count, BORE_TAG_MAX_KINDS);
+    // the kinds are few and not matched themselves, no lower case copy
+    t->kinds = kinds_st.buf;
+    t->kind_off = kinds_st.off;
+    kinds_st.buf = NULL;
+    kinds_st.off = NULL;
+    bore_strtab_clear(&kinds_st);
     if (bore_strtab_take(&files_st, &t->files, &t->files_lc, &t->file_off) == FAIL
             || bore_strtab_take(&scopes_st, &t->scopes, &t->scopes_lc, &t->scope_off) == FAIL)
         goto fail;
@@ -1448,6 +1564,7 @@ fail:
         bore_tagbuild_free(&parts[n]);
     bore_strtab_clear(&files_st);
     bore_strtab_clear(&scopes_st);
+    bore_strtab_clear(&kinds_st);
     bore_tagidx_free(t);
     return NULL;
 }
@@ -1584,61 +1701,64 @@ typedef struct bore_tagscan_T
     bore_tagidx_T* t;
     const bore_pick_query_T* q;
     const char* names;      // "names" or "names_lc"
+    const u32* term_chars;  // per term, see bore_char_mask()
     const u32* file_mask;   // per file, bit k set when term k is in its name
     const u32* scope_mask;  // per scope, bit k set when term k is in it
+    const u32* kind_mask;   // per kind, bit k set when term k is in its label
+    const u8* kind_pri;     // per kind, see bore_kind_pri()
     int file_id;            // only the tags of this file, or -1
     const int* cand;        // candidate tags, NULL for all
     int begin;
     int end;
     int src;
-    int* found;             // matching tags
+    int* found;             // matching tags, when there are at most "found_max"
+    int found_max;
     int found_count;
     bore_pick_topk_T topk;
 } bore_tagscan_T;
 
 /*
  * Score tag "i", -1 when it does not match.  Every term must be in the tag
- * name, its scope or the file name.  For the first term that is in the name:
- * the tags where it is the whole name come first, then a name prefix, then
- * anywhere in the name, then tags where no term is in the name.  Then
- * shorter names, then types before definitions before declarations.
+ * name, its scope, the label of its kind or the file name.  For the first
+ * term that is in the name: the tags where it is the whole name come first,
+ * then a name prefix, then anywhere in the name, then tags where no term is
+ * in the name.  Then shorter names, then types before definitions before
+ * declarations.
  */
     static int
 bore_tagscan_score(const bore_tagscan_T* s, int i)
 {
     const bore_pick_query_T* q = s->q;
-    const char* name = s->names + s->t->name_off[i];
-    const char* first = NULL;
-    int first_k = 0;
+    const bore_tagidx_T* t = s->t;
+    const char* name = s->names + t->name_off[i];
+    u32 missing = ~t->name_mask[i];
+    int kind = t->kind_id[i];
+    int cls = 3;
     u32 mask;
     int name_len;
-    int cls;
     int k;
 
     if (q->term_count == 0)
         return 0;
-    mask = s->file_mask[s->t->file_id[i]] | s->scope_mask[s->t->scope_id[i]];
+    mask = s->file_mask[t->file_id[i]] | s->scope_mask[t->scope_id[i]]
+                                                        | s->kind_mask[kind];
+    name_len = (int)(t->name_off[i + 1] - t->name_off[i]) - 1;
     for (k = 0; k < q->term_count; ++k)
     {
-        const char* p = strstr(name, q->terms[k]);
-        if (p == NULL && !(mask & (1u << k)))
-            return -1;
-        if (p != NULL && first == NULL)
+        const char* p = NULL;
+
+        // most names do not have all the characters, no need to look at them
+        if ((s->term_chars[k] & missing) == 0)
+            p = strstr(name, q->terms[k]);
+        if (p == NULL)
         {
-            first = p;
-            first_k = k;
+            if (!(mask & (1u << k)))
+                return -1;
         }
+        else if (cls == 3)
+            cls = p != name ? 2 : name_len == q->term_len[k] ? 0 : 1;
     }
-    name_len = (int)STRLEN(name);
-    if (first == NULL)
-        cls = 3;
-    else if (first != name)
-        cls = 2;
-    else if (name_len == q->term_len[first_k])
-        cls = 0;
-    else
-        cls = 1;
-    return (cls << 24) | (MIN(name_len, 0xff) << 16) | (s->t->kind_pri[i] << 8);
+    return (cls << 24) | (MIN(name_len, 0xff) << 16) | (s->kind_pri[kind] << 8);
 }
 
     static void
@@ -1659,83 +1779,288 @@ bore_tagscan_run(void* arg, int part)
             continue;
         if (s->file_id >= 0)
             score = bore_tagidx_lnum(s->t, i);
-        if (s->found != NULL)
+        if (s->found_count < s->found_max)
             s->found[s->found_count] = i;
         ++s->found_count;
         bore_pick_topk_push(&s->topk, score, s->src, i);
     }
 }
 
+#define BORE_TERMMASK_CHUNK 4096
+
 /*
- * For each of the "count" strings at "strs" + "off"[n], bit k set when term
- * k of "q" is in it.  Returns NULL when out of memory.
+ * For strings of a tags index, bit k set when term k of "q" is in it.
  */
-    static u32*
-bore_term_masks(const bore_pick_query_T* q, const char* strs, const u32* off,
-        int count)
+typedef struct bore_termmask_T
 {
-    u32* mask = ALLOC_CLEAR_MULT(u32, count + 1);
+    const bore_pick_query_T* q;
+    const char* strs;
+    const u32* off;
+    int count;
+    u32* mask;
+} bore_termmask_T;
+
+/*
+ * Do chunk "part" of the two tables at "arg", run by a thread.
+ */
+    static void
+bore_termmask_run(void* arg, int part)
+{
+    const bore_termmask_T* m = (const bore_termmask_T*)arg;
+    int chunks = (m->count + BORE_TERMMASK_CHUNK - 1) / BORE_TERMMASK_CHUNK;
+    int end;
     int n;
     int k;
 
-    if (mask == NULL)
-        return NULL;
-    for (n = 0; n < count; ++n)
+    if (part >= chunks)
     {
-        for (k = 0; k < q->term_count; ++k)
-        {
-            if (strstr(strs + off[n], q->terms[k]) != NULL)
-                mask[n] |= 1u << k;
-        }
+        part -= chunks;
+        ++m;
     }
-    return mask;
+    n = part * BORE_TERMMASK_CHUNK;
+    end = MIN(n + BORE_TERMMASK_CHUNK, m->count);
+    for (; n < end; ++n)
+    {
+        u32 mask = 0;
+
+        for (k = 0; k < m->q->term_count; ++k)
+        {
+            if (strstr(m->strs + m->off[n], m->q->terms[k]) != NULL)
+                mask |= 1u << k;
+        }
+        m->mask[n] = mask;
+    }
 }
 
 /*
- * Scan the index for "query".  With "file_id" >= 0 only the tags of that
- * file are considered and they are ranked by line number.  When "query"
- * extends the previous query only the previous matches are scanned.
+ * The number of threads for a scan of "work" tags or strings.  More than for
+ * building the index, which is limited by the memory speed.
+ */
+    static int
+bore_tagscan_thread_count(int work, int per_thread)
+{
+    int n = MIN(bore_cpu_count(), BORE_TAGSCAN_MAX_THREADS);
+
+    n = MIN(n, work / per_thread);
+    return MAX(n, 1);
+}
+
+/*
+ * The label of kind "n" of the index as shown by the caller, see
+ * f_bore_tags().
+ */
+    static const char*
+bore_tagidx_kind_label(bore_tagidx_T* t, int n, dict_T* kinds, dict_T* cs_kinds)
+{
+    const char* kind = t->kinds + t->kind_off[n];
+    dictitem_T* di = NULL;
+
+    if (*kind == '\001')
+    {
+        ++kind;
+        if (cs_kinds != NULL && *kind != NUL)
+            di = dict_find(cs_kinds, (char_u*)kind, -1);
+    }
+    if (di == NULL && *kind != NUL)
+        di = dict_find(kinds, (char_u*)kind, -1);
+    if (di != NULL && di->di_tv.v_type == VAR_STRING
+                                        && di->di_tv.vval.v_string != NULL)
+        return (char*)di->di_tv.vval.v_string;
+    return kind;
+}
+
+/*
+ * Return TRUE when everything that "q" matches is also matched by "old":
+ * every term of "old" is in a term of "q".
+ */
+    static int
+bore_pick_query_narrows(const bore_pick_query_T* q, const bore_pick_query_T* old)
+{
+    int i;
+    int k;
+
+    if (q->ic && !old->ic)
+        return FALSE;
+    for (i = 0; i < old->term_count; ++i)
+    {
+        for (k = 0; k < q->term_count; ++k)
+        {
+            if (bore_pick_find(q->terms[k], old->terms[i], old->term_len[i],
+                                                            old->ic) != NULL)
+                break;
+        }
+        if (k == q->term_count)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+    static int
+bore_pick_query_equal(const bore_pick_query_T* a, const bore_pick_query_T* b)
+{
+    int k;
+
+    if (a->ic != b->ic || a->term_count != b->term_count)
+        return FALSE;
+    for (k = 0; k < a->term_count; ++k)
+    {
+        if (STRCMP(a->terms[k], b->terms[k]) != 0)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * Add the best "limit" matches of "h" to "topk".
+ */
+    static void
+bore_taghist_push(const bore_taghist_T* h, int src, int limit,
+        bore_pick_topk_T* topk)
+{
+    int k;
+
+    for (k = 0; k < h->topk.size && k < limit; ++k)
+        bore_pick_topk_push(topk, h->topk.heap[k].score, src, h->topk.heap[k].idx);
+}
+
+/*
+ * Add "h" as the latest query.  Matches that cannot be used for what is typed
+ * next are freed, the index may have millions of tags.
+ */
+    static void
+bore_taghist_add(bore_tagidx_T* t, bore_taghist_T* h)
+{
+    int n;
+
+    for (n = 0; n < t->hist_count; ++n)
+    {
+        if (!bore_pick_query_narrows(&h->q, &t->hist[n]->q))
+            VIM_CLEAR(t->hist[n]->idx);
+    }
+    if (t->hist_count == BORE_TAGHIST_MAX)
+        bore_taghist_free(t->hist[--t->hist_count]);
+    mch_memmove(t->hist + 1, t->hist, sizeof(t->hist[0]) * t->hist_count);
+    t->hist[0] = h;
+    ++t->hist_count;
+}
+
+/*
+ * Scan the index for "query", "q" is made from it.  With "file_id" >= 0 only
+ * the tags of that file are considered and they are ranked by line number.
+ * When "kinds" is not NULL the terms also match the label of the kind.
  */
     static void
 bore_tagidx_query(bore_tagidx_T* t, int src, const char* query,
-        const bore_pick_query_T* q, int file_id, int limit,
-        bore_pick_topk_T* topk, int* total)
+        const bore_pick_query_T* q, dict_T* kinds, dict_T* cs_kinds,
+        int file_id, int limit, bore_pick_topk_T* topk, int* total)
 {
-    bore_tagscan_T scan[BORE_PICK_MAX_THREADS];
+    bore_tagscan_T scan[BORE_TAGSCAN_MAX_THREADS];
+    u32 term_chars[BORE_PICK_MAX_TERMS];
+    u32 kind_mask[BORE_TAG_MAX_KINDS];
+    u8 kind_pri[BORE_TAG_MAX_KINDS];
+    bore_termmask_T masks[2];
+    bore_taghist_T* h = NULL;
     const int* cand = NULL;
-    int cand_count;
-    u32* file_mask;
-    u32* scope_mask;
-    int* found = NULL;
+    int cand_count = t->count;
+    int found_max;
     int found_count = 0;
-    int keep_found = q->term_count > 0;
-    int nparts;
+    u32 labels = 0;
+    int nparts = 0;
     int n;
     int k;
 
-    if (t->last_query != NULL && t->last_idx != NULL && t->last_file == file_id
-            && STRNCMP(query, t->last_query, STRLEN(t->last_query)) == 0)
+    if (q->term_count == 0 && file_id < 0)
     {
-        cand = t->last_idx;
-        cand_count = t->last_count;
-    }
-    else
-        cand_count = t->count;
-
-    // which terms are in each file name and in each scope
-    file_mask = bore_term_masks(q, q->ic ? t->files_lc : t->files, t->file_off,
-            t->file_count);
-    scope_mask = bore_term_masks(q, q->ic ? t->scopes_lc : t->scopes,
-            t->scope_off, t->scope_count);
-    if (file_mask == NULL || scope_mask == NULL)
-    {
-        vim_free(file_mask);
-        vim_free(scope_mask);
+        // all tags match equally
+        for (n = 0; n < t->count && n < limit; ++n)
+            bore_pick_topk_push(topk, 0, src, n);
+        *total += t->count;
         return;
     }
 
-    nparts = bore_pick_thread_count(cand_count);
+    // which terms are in the label of each kind
+    for (n = 0; n < t->kind_count; ++n)
+    {
+        const char* kind = t->kinds + t->kind_off[n];
+
+        kind_pri[n] = bore_kind_pri((u8)kind[*kind == '\001' ? 1 : 0]);
+        kind_mask[n] = 0;
+        if (kinds != NULL)
+        {
+            const char* label = bore_tagidx_kind_label(t, n, kinds, cs_kinds);
+
+            labels = labels * 31 + bore_hash_n(label, STRLEN(label));
+            for (k = 0; k < q->term_count; ++k)
+            {
+                if (bore_pick_find(label, q->terms[k], q->term_len[k], q->ic) != NULL)
+                    kind_mask[n] |= 1u << k;
+            }
+        }
+    }
+    if (labels != t->hist_labels)
+    {
+        bore_taghist_clear(t);
+        t->hist_labels = labels;
+    }
+
+    // use the result of the same query, or the matches of a wider one
+    for (n = 0; n < t->hist_count; ++n)
+    {
+        bore_taghist_T* o = t->hist[n];
+
+        if (o->file_id != file_id)
+            continue;
+        if (bore_pick_query_equal(q, &o->q)
+                          && (o->topk.cap >= limit || o->topk.size == o->total))
+        {
+            bore_taghist_push(o, src, limit, topk);
+            *total += o->total;
+            return;
+        }
+        if (o->idx != NULL && o->total < cand_count
+                                          && bore_pick_query_narrows(q, &o->q))
+        {
+            cand = o->idx;
+            cand_count = o->total;
+        }
+    }
+
+    for (k = 0; k < q->term_count; ++k)
+        term_chars[k] = bore_char_mask(q->terms[k], q->term_len[k]);
+
     vim_memset(scan, 0, sizeof(scan));
+    vim_memset(masks, 0, sizeof(masks));
+    h = ALLOC_CLEAR_ONE(bore_taghist_T);
+    if (h == NULL || bore_pick_topk_init(&h->topk, limit) == FAIL)
+        goto cleanup;
+    h->query = (char*)vim_strsave((char_u*)query);
+    if (h->query == NULL)
+        goto cleanup;
+    bore_pick_query_init(&h->q, h->query);
+    h->file_id = file_id;
+
+    // which terms are in each file name and in each scope
+    masks[0].q = q;
+    masks[0].strs = q->ic ? t->files_lc : t->files;
+    masks[0].off = t->file_off;
+    masks[0].count = t->file_count;
+    masks[0].mask = ALLOC_MULT(u32, t->file_count + 1);
+    masks[1].q = q;
+    masks[1].strs = q->ic ? t->scopes_lc : t->scopes;
+    masks[1].off = t->scope_off;
+    masks[1].count = t->scope_count;
+    masks[1].mask = ALLOC_MULT(u32, t->scope_count + 1);
+    if (masks[0].mask == NULL || masks[1].mask == NULL)
+        goto cleanup;
+    bore_parallel_for(
+            (t->file_count + BORE_TERMMASK_CHUNK - 1) / BORE_TERMMASK_CHUNK
+            + (t->scope_count + BORE_TERMMASK_CHUNK - 1) / BORE_TERMMASK_CHUNK,
+            bore_tagscan_thread_count(t->file_count + t->scope_count, 10000),
+            bore_termmask_run, masks);
+
+    // Keep the matches when scanning only those is much faster.
+    found_max = t->count / 4;
+    nparts = bore_tagscan_thread_count(cand_count, 50000);
     for (n = 0; n < nparts; ++n)
     {
         bore_tagscan_T* s = &scan[n];
@@ -1743,55 +2068,51 @@ bore_tagidx_query(bore_tagidx_T* t, int src, const char* query,
         s->t = t;
         s->q = q;
         s->names = q->ic ? t->names_lc : t->names;
-        s->file_mask = file_mask;
-        s->scope_mask = scope_mask;
+        s->term_chars = term_chars;
+        s->file_mask = masks[0].mask;
+        s->scope_mask = masks[1].mask;
+        s->kind_mask = kind_mask;
+        s->kind_pri = kind_pri;
         s->file_id = file_id;
         s->cand = cand;
         s->begin = (int)((long long)cand_count * n / nparts);
         s->end = (int)((long long)cand_count * (n + 1) / nparts);
         s->src = src;
-        // without terms all tags match, there is nothing to narrow
-        s->found = keep_found ? ALLOC_MULT(int, s->end - s->begin + 1) : NULL;
-        if ((keep_found && s->found == NULL)
-                || bore_pick_topk_init(&s->topk, limit) == FAIL)
-        {
-            nparts = n + 1;
+        s->found_max = MIN(s->end - s->begin, found_max);
+        s->found = ALLOC_MULT(int, s->found_max + 1);
+        if (s->found == NULL || bore_pick_topk_init(&s->topk, limit) == FAIL)
             goto cleanup;
-        }
     }
 
     bore_parallel_for(nparts, nparts, bore_tagscan_run, scan);
 
-    // merge, keeping the order of the matches for narrowing
+    // merge, keeping the order of the matches
     for (n = 0; n < nparts; ++n)
+    {
+        for (k = 0; k < scan[n].topk.size; ++k)
+            bore_pick_topk_push(&h->topk, scan[n].topk.heap[k].score,
+                    scan[n].topk.heap[k].src, scan[n].topk.heap[k].idx);
         found_count += scan[n].found_count;
-    if (keep_found)
-        found = ALLOC_MULT(int, found_count + 1);
-    if (found != NULL)
+    }
+    bore_pick_topk_sort(&h->topk);
+    h->total = found_count;
+    if (found_count <= found_max)
+        h->idx = ALLOC_MULT(int, found_count + 1);
+    if (h->idx != NULL)
     {
         int pos = 0;
 
         for (n = 0; n < nparts; ++n)
         {
-            mch_memmove(found + pos, scan[n].found, sizeof(int) * scan[n].found_count);
+            mch_memmove(h->idx + pos, scan[n].found, sizeof(int) * scan[n].found_count);
             pos += scan[n].found_count;
         }
     }
-    for (n = 0; n < nparts; ++n)
-    {
-        for (k = 0; k < scan[n].topk.size; ++k)
-            bore_pick_topk_push(topk, scan[n].topk.heap[k].score,
-                    scan[n].topk.heap[k].src, scan[n].topk.heap[k].idx);
-        *total += scan[n].found_count;
-    }
 
-    vim_free(t->last_idx);
-    VIM_CLEAR(t->last_query);
-    t->last_idx = found;
-    t->last_count = found_count;
-    if (found != NULL)
-        t->last_query = (char*)vim_strsave((char_u*)query);
-    t->last_file = file_id;
+    bore_taghist_push(h, src, limit, topk);
+    *total += found_count;
+    bore_taghist_add(t, h);
+    h = NULL;
 
 cleanup:
     for (n = 0; n < nparts; ++n)
@@ -1799,8 +2120,9 @@ cleanup:
         vim_free(scan[n].found);
         bore_pick_topk_free(&scan[n].topk);
     }
-    vim_free(file_mask);
-    vim_free(scope_mask);
+    vim_free(masks[0].mask);
+    vim_free(masks[1].mask);
+    bore_taghist_free(h);
 }
 
 /*
@@ -1890,6 +2212,10 @@ bore_tagidx_add_item(bore_tagidx_T* t, int i, list_T* l)
  *   file   only the tags in this file (full path), ordered by line number
  *   cache  when false the index is not kept, e.g. for a temporary file
  *          (default true)
+ *   kinds  dict with the labels of kinds, e.g. {'f': 'function'}.  When given
+ *          the terms also match the label of the kind of a tag, or the kind
+ *          itself when it has no label.
+ *   cs_kinds  like "kinds" for tags in C# files, used before "kinds"
  * Returns a dict with "items", a list of dicts with the keys "name",
  * "filename", "cmd", "kind", "line", "static", "scope", "signature" and
  * "typeref" (when present),
@@ -1904,6 +2230,8 @@ f_bore_tags(typval_T* argvars, typval_T* rettv)
     int idx_count = 0;
     list_T* items;
     list_T* files = NULL;
+    dict_T* kinds = NULL;
+    dict_T* cs_kinds = NULL;
     char_u* file_filter = NULL;
     char_u* query;
     int limit = 100;
@@ -1942,6 +2270,12 @@ f_bore_tags(typval_T* argvars, typval_T* rettv)
                     && *di->di_tv.vval.v_string != NUL)
                 file_filter = di->di_tv.vval.v_string;
             cache = dict_get_bool(d, "cache", TRUE);
+            di = dict_find(d, (char_u*)"kinds", -1);
+            if (di != NULL && di->di_tv.v_type == VAR_DICT)
+                kinds = di->di_tv.vval.v_dict;
+            di = dict_find(d, (char_u*)"cs_kinds", -1);
+            if (di != NULL && di->di_tv.v_type == VAR_DICT)
+                cs_kinds = di->di_tv.vval.v_dict;
         }
     }
     if (limit <= 0)
@@ -1992,7 +2326,8 @@ f_bore_tags(typval_T* argvars, typval_T* rettv)
             if (file_id < 0)
                 continue;
         }
-        bore_tagidx_query(idx[i], i, (char*)query, &q, file_id, limit, &topk, &total);
+        bore_tagidx_query(idx[i], i, (char*)query, &q, kinds, cs_kinds, file_id,
+                limit, &topk, &total);
     }
 
     bore_pick_topk_sort(&topk);
