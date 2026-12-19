@@ -1297,6 +1297,32 @@ do_mousescroll(cmdarg_T *cap)
     may_trigger_win_scrolled_resized();
 }
 
+#ifdef FEAT_BORE
+/*
+ * Find the window to scroll with the mouse wheel.  A popup without a scrollbar
+ * and a zindex below the default of 50, such as the sticky scroll header of
+ * boresticky.vim, is part of the window below it: scroll that window.
+ */
+    static win_T *
+bore_find_scroll_win(int *rowp, int *colp)
+{
+    int	    row = *rowp;
+    int	    col = *colp;
+    win_T   *wp = mouse_find_win(rowp, colp, FIND_POPUP);
+
+# ifdef FEAT_PROP_POPUP
+    if (wp != NULL && WIN_IS_POPUP(wp) && !wp->w_has_scrollbar
+						       && wp->w_zindex < 50)
+    {
+	*rowp = row;
+	*colp = col;
+	wp = mouse_find_win(rowp, colp, IGNORE_POPUP);
+    }
+# endif
+    return wp;
+}
+#endif
+
 /*
  * Insert mode implementation for scrolling in direction "dir", which is
  * one of the MSCR_ values.
@@ -1347,7 +1373,11 @@ ins_mousescroll(int dir)
 	// NOTE: Must restore "curwin" to "old_curwin" before returning!
 	int row = mouse_row;
 	int col = mouse_col;
+#ifdef FEAT_BORE
+	curwin = bore_find_scroll_win(&row, &col);
+#else
 	curwin = mouse_find_win(&row, &col, FIND_POPUP);
+#endif
 	if (curwin == NULL)
 	{
 	    curwin = old_curwin;
@@ -2528,7 +2558,11 @@ nv_mousescroll(cmdarg_T *cap)
 	// NOTE: Must restore "curwin" to "old_curwin" before returning!
 	int row = mouse_row;
 	int col = mouse_col;
+#ifdef FEAT_BORE
+	curwin = bore_find_scroll_win(&row, &col);
+#else
 	curwin = mouse_find_win(&row, &col, FIND_POPUP);
+#endif
 	if (curwin == NULL)
 	{
 	    curwin = old_curwin;

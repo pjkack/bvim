@@ -91,6 +91,7 @@ NEW_TESTS = \
 	test_behave \
 	test_blob \
 	test_blockedit \
+	test_boresticky \
 	test_breakindent \
 	test_buffer \
 	test_bufline \
@@ -396,6 +397,7 @@ NEW_TESTS_RES = \
 	test_balloon_gui.res \
 	test_blob.res \
 	test_blockedit.res \
+	test_boresticky.res \
 	test_breakindent.res \
 	test_buffer.res \
 	test_bufline.res \

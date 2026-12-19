@@ -104,6 +104,16 @@ BoreTags[!]
 ------------------------------------------------------
 Build a tags file for the source files in the loaded solution, with parallel `ctags` jobs in the background (about one per cpu) whose sorted output is merged natively by `bore_mergetags()`. The tags file is replaced only when all jobs succeed, and added to `tags` when it is not in it. `:BoreTags!` stops a running build. A `.ctags` file in the solution directory is passed with `--options`. Options: `g:borepick_tags_file` (`g:bore_base_dir` + `tags`), `g:borepick_ctags_command` (`ctags`), `g:borepick_ctags_options` (`['--languages=C,C++,C#,Python,Vim', '--c++-kinds=+p', '--extras=-anonymous', '--fields=+nS', '--tag-relative=yes']`), `g:borepick_ctags_extensions` (the extensions of the files passed to ctags, empty for all), `g:borepick_ctags_jobs` and `g:borepick_tags_add` (1).
 
+BoreSticky[!] [on|off|toggle]
+------------------------------------------------------
+Sticky scroll: the first lines of the namespace, class, function, `if`, `case` etc. around the cursor stay visible in a header when they are scrolled out of view. Scopes that the cursor is not in are not shown, so the header grows and shrinks as the cursor moves. Enabled by default in all windows, `:BoreSticky` toggles it and `:BoreSticky!` only for the current window. Click on a line in the header to jump to it, `CTRL-O` goes back. The mouse wheel over the header scrolls the window.
+
+Scopes are found by indent, with special handling of braces, `else`, `case`, labels such as `public:`, preprocessor lines, comments and functions that span lines. A block that does not belong to a statement is shown as its `{`. Markdown and vimwiki use the headings. The cursor is kept out from under the header with a local `'scrolloff'`, so `zt`, `H` and `k` work as usual.
+
+The right end of the border shows what is not visible elsewhere: the `#if` conditions around the cursor, and the function the cursor is in with the position in it and its length, e.g. `#if WITH_EDITOR  FFoo::Tick 12/33`.
+
+Options: `g:boresticky_enabled` (1), `g:boresticky_max_lines` (5, also limited to a third of the window; when there are more scopes a `···` line replaces the ones in the middle), `g:boresticky_border` (1), `g:boresticky_border_char` (`━`), `g:boresticky_info` (`['condition', 'position']`, `[]` for a plain border) and `g:boresticky_ignore_filetypes` (`['diff', 'gitcommit', 'help', 'netrw', 'qf', 'text']`). Highlight groups: `BoreStickyNormal`, `BoreStickyLineNr`, `BoreStickyBorder` and `BoreStickyInfo`. When context.vim is installed it starts disabled, unless `g:context_enabled` is set.
+
 bore_filter(pattern [, limit]), bore_filterlist(list, pattern [, opts]), bore_listfiles(dir [, opts]), bore_tags(pattern, opts), bore_mergetags(files, output)
 ------------------------------------------------------
 The c functions used by `:BorePick`, see the comments in `src/if_bore.c` and `src/if_bore_pick.c`. `bore_filter()` filters the solution files, `bore_filterlist()` any list of strings (returns indexes), `bore_listfiles()` lists a directory tree with a thread pool and `bore_tags()` filters an in-memory index of tags files, optionally only the tags of one file or without keeping the index (`cache: false`, used for the buffer tags from ctags), and `bore_mergetags()` merges sorted tags files like `sort -m -u`.
